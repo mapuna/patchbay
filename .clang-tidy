@@ -1,0 +1,193 @@
+---
+# Clang-Tidy checks for Patchbay's C++20 code.
+#
+# CERT, Clang Static Analyzer, and the other checks below cover defects
+# such as invalid memory access, unsafe library calls, and data races.
+# Review access control, authentication, dependency provenance, deployment
+# configuration, and logging separately under the OWASP Top 10.
+# https://top10.owasp.org/2025/
+
+Checks: >
+  -*,
+
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  concurrency-*,
+  cppcoreguidelines-*,
+  hicpp-*,
+  misc-*,
+  modernize-*,
+  performance-*,
+  portability-*,
+  readability-*,
+
+  -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape,
+  -cert-err58-cpp,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -hicpp-named-parameter,
+  -hicpp-uppercase-literal-suffix,
+  -misc-include-cleaner,
+  -misc-non-private-member-variables-in-classes,
+  -modernize-use-trailing-return-type,
+  -readability-identifier-length,
+  -readability-named-parameter,
+  -readability-uppercase-literal-suffix
+
+# Excluded-check rationale:
+#   bugprone-easily-swappable-parameters  -- extremely high false-positive
+#     rate on ordinary numeric/string parameter lists; not a MISRA/CERT rule.
+#   bugprone-exception-escape             -- frequent false positives once
+#     noexcept can't be fully resolved across translation units.
+#   cert-err58-cpp                        -- flags every static/global object
+#     with a non-trivial constructor (loggers, registries); too broad to be
+#     actionable as written. Re-enable per-project if init-order UB is a
+#     real concern for your globals.
+#   cppcoreguidelines-avoid-magic-numbers -- superseded by the more
+#     configurable readability-magic-numbers below (avoids a duplicate,
+#     differently-configured diagnostic for the same intent).
+#   hicpp-named-parameter / readability-named-parameter,
+#   hicpp-uppercase-literal-suffix / readability-uppercase-literal-suffix,
+#   readability-identifier-length,
+#   modernize-use-trailing-return-type    -- pure style preferences with no
+#     CERT/MISRA/OWASP mapping; left to project .clang-format / code review.
+#   misc-include-cleaner                  -- requires curated IWYU mappings
+#     to be usable; noisy without them. Enable per-project once mappings
+#     exist.
+#   misc-non-private-member-variables-in-classes -- an encapsulation style
+#     guideline (Core Guidelines C.2), not a defect check; fires constantly
+#     on plain aggregate/POD types. Enable per-project if strict
+#     encapsulation is required.
+
+# Treat security, correctness, and naming findings as errors.
+WarningsAsErrors: >
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  concurrency-*,
+  cppcoreguidelines-init-variables,
+  cppcoreguidelines-narrowing-conversions,
+  cppcoreguidelines-no-malloc,
+  cppcoreguidelines-owning-memory,
+  cppcoreguidelines-pro-bounds-*,
+  cppcoreguidelines-pro-type-*,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-virtual-class-destructor,
+  hicpp-no-assembler,
+  hicpp-no-malloc,
+  hicpp-signed-bitwise,
+  hicpp-vararg,
+  misc-no-recursion,
+  misc-non-copyable-objects,
+  misc-throw-by-value-catch-by-reference,
+  readability-identifier-naming
+
+HeaderFilterRegex: '.*'
+HeaderFileExtensions: [h, hh, hpp, hxx, inl]
+FormatStyle: file
+UseColor: true
+InheritParentConfig: true
+SystemHeaders: false
+
+CheckOptions:
+  # --- Bounds / memory safety (CERT ARR/MEM, CWE-119/125/787) ---
+  - key: cppcoreguidelines-pro-bounds-constant-array-index.GslHeader
+    value: ''
+  - key: cppcoreguidelines-pro-bounds-constant-array-index.IncludeStyle
+    value: google
+
+  - key: cppcoreguidelines-no-malloc.Allocations
+    value: '::malloc;::calloc'
+  - key: cppcoreguidelines-no-malloc.Deallocations
+    value: '::free'
+  - key: cppcoreguidelines-no-malloc.Reallocations
+    value: '::realloc'
+
+  # Flag additional unsafe library functions, including mktemp and rand.
+  - key: bugprone-unsafe-functions.ReportMoreUnsafeFunctions
+    value: 'true'
+
+  # --- Function complexity limits (security through simplicity; MISRA
+  #     discourages deep nesting and long functions) ---
+  - key: readability-function-cognitive-complexity.Threshold
+    value: '25'
+  - key: readability-function-size.LineThreshold
+    value: '200'
+  - key: readability-function-size.StatementThreshold
+    value: '100'
+  - key: readability-function-size.BranchThreshold
+    value: '10'
+  - key: readability-function-size.ParameterThreshold
+    value: '6'
+  - key: readability-function-size.NestingThreshold
+    value: '4'
+
+  # Names of types, functions, variables, and macros.
+  - key: readability-identifier-naming.ClassCase
+    value: CamelCase
+  - key: readability-identifier-naming.StructCase
+    value: CamelCase
+  - key: readability-identifier-naming.EnumCase
+    value: CamelCase
+  - key: readability-identifier-naming.UnionCase
+    value: CamelCase
+  - key: readability-identifier-naming.TypeAliasCase
+    value: CamelCase
+  - key: readability-identifier-naming.TypedefCase
+    value: CamelCase
+  - key: readability-identifier-naming.NamespaceCase
+    value: lower_case
+  - key: readability-identifier-naming.FunctionCase
+    value: lower_case
+  - key: readability-identifier-naming.MethodCase
+    value: lower_case
+  - key: readability-identifier-naming.VariableCase
+    value: lower_case
+  - key: readability-identifier-naming.ParameterCase
+    value: lower_case
+  - key: readability-identifier-naming.ConstantParameterCase
+    value: lower_case
+  - key: readability-identifier-naming.MemberCase
+    value: lower_case
+  - key: readability-identifier-naming.ConstantMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.GlobalVariableCase
+    value: UPPER_CASE
+  - key: readability-identifier-naming.ConstantCase
+    value: UPPER_CASE
+  - key: readability-identifier-naming.MacroDefinitionCase
+    value: UPPER_CASE
+
+  # --- Magic numbers ---
+  - key: readability-magic-numbers.IgnoredIntegerValues
+    value: '0;1;2;-1'
+  - key: readability-magic-numbers.IgnoredFloatingPointValues
+    value: '0.0;1.0;-1.0'
+  - key: readability-magic-numbers.IgnoreBitFieldsWidths
+    value: '1'
+  - key: readability-magic-numbers.IgnorePowersOf2IntegerValues
+    value: '1'
+
+  # --- Performance ---
+  - key: performance-unnecessary-value-param.IncludeStyle
+    value: google
+  - key: performance-move-const-arg.CheckTriviallyCopyableMove
+    value: '1'
+
+  # --- Const correctness (immutability reduces attack surface for
+  #     accidental state mutation -- CERT DCL/EXP alignment) ---
+  - key: misc-const-correctness.AnalyzeValues
+    value: '1'
+  - key: misc-const-correctness.AnalyzeReferences
+    value: '1'
+  - key: misc-const-correctness.WarnPointersAsValues
+    value: '1'
+
+  # --- Portability: default '*' is a permissive placeholder (allows all
+  #     system headers, i.e. the check is a no-op as shipped). For
+  #     embedded/cross-platform targets, replace with an explicit allowlist,
+  #     e.g. 'stdio.h;stdint.h;stddef.h;string.h', to flag POSIX/OS-specific
+  #     headers (CERT ENV/MSC portability rules, MISRA Dir 4.11-adjacent). ---
+  - key: portability-restrict-system-includes.Includes
+    value: '*'

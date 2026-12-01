@@ -1,0 +1,46 @@
+#ifndef PATCHBAY_PEER_RELAY_ACTION_HPP
+#define PATCHBAY_PEER_RELAY_ACTION_HPP
+
+#include <cstdint>
+
+#include "peer_feed_interest.hpp"
+
+namespace patchbay {
+
+enum class PeerRelayState : std::uint8_t {
+    CLOSED,
+    OPENING,
+    OPEN,
+    CLOSING,
+    OUTCOME_UNKNOWN,
+};
+
+enum class PeerRelayAction : std::uint8_t {
+    NONE,
+    OPEN,
+    CLOSE,
+    INSPECT,
+};
+
+// Use the observed state of the same relay. Check an unfinished operation
+// before issuing another open or close for that relay.
+[[nodiscard]] inline PeerRelayAction choose_peer_relay_action(
+    const PeerFeedInterest& interest, PeerRelayState state) {
+    switch (state) {
+        case PeerRelayState::CLOSED:
+            return interest.is_needed( ) ? PeerRelayAction::OPEN
+                                         : PeerRelayAction::NONE;
+        case PeerRelayState::OPEN:
+            return interest.is_needed( ) ? PeerRelayAction::NONE
+                                         : PeerRelayAction::CLOSE;
+        case PeerRelayState::OPENING:
+        case PeerRelayState::CLOSING:
+        case PeerRelayState::OUTCOME_UNKNOWN:
+            return PeerRelayAction::INSPECT;
+    }
+    return PeerRelayAction::INSPECT;
+}
+
+}  // namespace patchbay
+
+#endif

@@ -1,0 +1,101 @@
+# Patchbay
+
+Patchbay will be a C++20 library for distributing live streams across instances of an application. It will place the work of reading streams independently of the work of serving clients. A node can do both jobs.
+
+## API Terminology
+
+### Hosts, Nodes, and Connections
+
+| Term | Meaning |
+| --- | --- |
+| Host | The application that embeds Patchbay. The host defines source identities, authorizes client subscriptions, and handles its own connections, protocols, and stream transformations. Patchbay coordinates placement and resolves routes. |
+| Node, `NodeId`, `NodeIncarnation` | A node is a running instance of the host. Its configured `NodeId` stays the same across restarts. Each process start gets a new `NodeIncarnation`, so the cluster can distinguish messages from the previous process. Give distinct nodes distinct `NodeId` values. |
+| Logical source, `SourceId` | The input a client subscribes to, such as the video from one camera or the output of one inference request. The host maps every reference to that input to the same `SourceId`, which survives reconnects. Independent inference requests can share an HTTP endpoint and still have different source IDs. |
+| Source owner, upstream connection | The source owner is the node assigned to read a source. The upstream connection is the session between that node and the origin that produces the stream, such as the owner's RTSP session with a camera. |
+| Serving node, client session, `SessionId` | The serving node holds the client's downstream connection and delivers its subscriptions. A `SessionId` identifies one client session. The same client can have several sessions, each with its own ID. |
+| `SessionGeneration` | A number that identifies a particular connection for the same session ID. A reconnect that starts a new connection gets a new generation. This lets the serving node tell which connection a delayed disconnect refers to. |
+| `Subscription`, `RepresentationKey` | A subscription records which connection wants which source and in which form. The representation key identifies the form and its sharing rules. For example, blurred and unblurred versions of the video from one camera need different keys. The host authorizes the subscription before delivering it or sharing a relay. |
+| Peer relay | Forwarding the current stream from its owner to the node serving the client. The names `PeerFeedKey` and `PeerFeedInterest` use *feed* for the stream carried over that relay. |
+| Relay key, `PeerFeedKey` | Identifies the exact stream instance, representation, and receiving process so Patchbay can tell which subscribers can share the relay. A camera reconnect or a restart of the receiving process changes the key. |
+| Relay demand, `PeerFeedInterest` | Whether the serving process still needs the relay. Each complete subscriber list has a revision number. A higher number means a newer list for that relay. |
+| Relay state and action | The state describes what the transport knows about the relay, such as whether it is open or still opening. The action tells the transport what to do next. The transport is the code that moves the stream between nodes. |
+| Source route | Where a serving node gets the current stream. A local route means this process owns the stream. A remote route means the serving node gets the stream from another node. An unavailable route means there is currently no stream this process can use. |
+
+### Shared Relay Lifetime
+
+Suppose node A reads `camera-7` and its current stream instance is `stream-12`. Alice and Bob each have a session on node B and are subscribed to the same shareable representation of `camera-7`. B can receive one copy of `stream-12` from A and deliver it to both sessions. That forwarding from A to B is the peer relay.
+
+If Alice leaves, B still needs the relay for Bob. When Bob leaves too, B can release it. `PeerFeedInterest` tracks those changes and remembers the newest revision so an older subscriber list cannot restart forwarding. Node A may still need its camera connection to serve another node.
+
+If Bob leaves while the relay is still opening, B checks whether the open succeeded. If it did, B asks the transport to close the relay. If the relay is already closed, B has nothing else to do.
+
+### Assignments, Grants, and Attempts
+
+A `SourceAssignment` records the intended owner of a source, including its node ID and process incarnation. The coordination backend orders ownership changes for that source using `OwnershipGeneration`. For a given source, a later generation supersedes the earlier one.
+
+The **coordination authority** is the part of Patchbay that commits decisions for the source. It issues a **grant** that permits the current owner, in its current process incarnation, to open the source under a particular ownership generation. There is at most one current grant per source. An **authorized attempt** is a specific upstream open that the authority has recorded under that grant. The host supplies any credentials that the origin requires.
+
+An `UpstreamAttempt` pairs the original assignment with an `UpstreamAttemptId`. Retrying or inspecting an open refers to that same attempt ID. A fresh open requires a new authorized attempt. A `StreamInstance` identifies the stream produced by a successful open and records the assignment in effect at the time. Use a fresh `StreamInstanceId` for every successful open, including reconnects by the same owner under the same generation.
+
+### Source Acquisition Adapter
+
+The host implements `SourceAcquisitionAdapter` using its source protocol client. `acquire()` carries out an authorized open, `retire()` requests closure of the session for the specified attempt, and `inspect_attempt()` asks the adapter to establish the state of that attempt. A delayed retirement still refers to the original attempt, even if a newer stream is already serving clients.
+
+To **dispatch** an attempt is to hand it to the host adapter to carry out. `dispatch_acquire()` checks that the requested open is still authorized for this node and this running process. If the check passes, it calls the local adapter's `acquire()` method.
+
+Each operation returns an `UpstreamObservation` for the attempt with one `UpstreamOutcome` value.
+
+| Outcome | Meaning |
+| --- | --- |
+| `UpstreamInProgress` | The operation is underway. The caller can inspect the attempt later. |
+| `UpstreamReady` | The adapter reports an open session and its stream instance ID. |
+| `UpstreamInactive` | The adapter has evidence that the session ended or that the attempt failed before opening one. |
+| `UpstreamOutcomeUnknown` | The adapter cannot establish what happened. Keep the original attempt ID for inspection. Retry that same ID only if the adapter can recognize it and avoid a second open. |
+
+An empty result from `dispatch_acquire()` means Patchbay rejected the request before calling the adapter. If the adapter throws or returns an unusable reply, Patchbay returns `UpstreamOutcomeUnknown` for the original attempt. The source may already have accepted the open by then.
+
+`ready_stream()` extracts the stream instance from a ready observation. Before publishing it, the authority checks that the observation matches the current authorized attempt.
+
+### Camera Reconnect
+
+Suppose node A reads `camera-7` under ownership generation 4. Its authorized attempt `open-12` succeeds and produces `stream-12`. If the connection fails and the same owner is authorized to reconnect under generation 4, the next open gets a new attempt ID and, on success, a new stream instance ID. The `SourceId`, `NodeId`, `NodeIncarnation`, and `OwnershipGeneration` stay the same in this example. The serving node uses the new stream instance ID to distinguish fresh data from a delayed packet from `stream-12`.
+
+## Source Ownership and Recovery
+
+Keeping one active upstream session per logical source is a best-effort goal. During a planned handoff, the adapter will retire the former owner's session before the replacement opens. After a failure, an isolated owner may still be connected to the source. If the adapter cannot confirm that the previous session has ended, recovery may open a replacement while the previous session is still active. Data produced during the interruption may be lost.
+
+## Coordination and Placement
+
+The first iteration will balance assigned source counts and client session counts independently. Pending admissions, which reserve space for client sessions at their destination nodes, will count toward the session load. In `coordinator` mode, one logical coordinator will order placement changes. In `peer` mode, peers will propose placements and each source or session record will have a replicated authority in its assigned shard. Both modes will require TLS 1.3 or later on every connection between nodes, including consensus and stream relays. A later policy will account for bandwidth and compute, including the traffic added or removed when a move changes which nodes receive a relay.
+
+A standalone chat node and client will exercise the installed public interface in both modes. The example will let a user's outgoing messages enter through one node while another node delivers that user's subscriptions. The existing streaming core will use the same library with its own adapters.
+
+## Source Tree
+
+`include/patchbay/` holds the public headers. `src/` holds the implementation used inside the library.
+
+| File | Data or Operation |
+| --- | --- |
+| [include/patchbay/identifiers.hpp](include/patchbay/identifiers.hpp) | `SourceId`, `NodeId`, and `SessionId` distinguish the logical source, the stable node, and the client session. |
+| [include/patchbay/source_assignment.hpp](include/patchbay/source_assignment.hpp) | `SourceAssignment` records the intended owner, its process incarnation, and the source ownership generation. |
+| [include/patchbay/upstream_attempt.hpp](include/patchbay/upstream_attempt.hpp) | `UpstreamAttempt` keeps the attempt ID and original assignment together so replies and retries can refer to the same open. |
+| [include/patchbay/stream_instance.hpp](include/patchbay/stream_instance.hpp) | `StreamInstance` identifies a successful upstream open, including a reconnect under the same assignment. |
+| [include/patchbay/upstream_observation.hpp](include/patchbay/upstream_observation.hpp) | `UpstreamObservation` records the adapter's result for an attempt. `ready_stream()` returns a stream instance when the adapter reports it ready. |
+| [include/patchbay/source_acquisition.hpp](include/patchbay/source_acquisition.hpp) | `SourceAcquisitionAdapter` is the interface the host implements to open, retire, and inspect an upstream attempt through its source protocol client. |
+| [include/patchbay/subscription.hpp](include/patchbay/subscription.hpp) | `Subscription` identifies a client connection by session ID and generation and pairs it with a source and representation key. |
+| [src/count_placement.hpp](src/count_placement.hpp) | `choose_least_loaded_node()` selects the eligible node with the lowest count, breaking ties by whether a node can reuse a stream it already receives and then by node ID. |
+| [src/peer_feed_interest.hpp](src/peer_feed_interest.hpp) | `PeerFeedInterest` uses numbered subscriber lists to report when the serving process starts or stops needing a relay. |
+| [src/peer_feed_key.hpp](src/peer_feed_key.hpp) | `make_peer_feed_key()` identifies a reusable relay for an authorized subscription and its remote route. |
+| [src/peer_relay_action.hpp](src/peer_relay_action.hpp) | `choose_peer_relay_action()` uses subscriber demand and the observed relay state to decide whether to open, close, inspect, or leave the relay alone. |
+| [src/source_acquisition_dispatch.hpp](src/source_acquisition_dispatch.hpp) | `dispatch_acquire()` calls the adapter when the requested attempt matches the current authorization and belongs to the local process. It reports an unknown outcome if the adapter throws or returns an observation for a different attempt. |
+| [src/source_readiness.hpp](src/source_readiness.hpp) | `resolve_ready_stream()` returns a stream instance only when a ready observation matches the currently authorized attempt. |
+| [src/source_route.hpp](src/source_route.hpp) | `resolve_source_route()` tells a serving process whether a ready stream is local, remote, or unavailable. A route identifies the stream and the owning process. |
+
+## Build Setup
+
+Configure the C++20 project from the repository root with the toolchain in your centralized vcpkg installation.
+
+```sh
+cmake -S . -B build \
+  -DCMAKE_TOOLCHAIN_FILE="$HOME/.local/vcpkg/scripts/buildsystems/vcpkg.cmake"
+```

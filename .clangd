@@ -1,0 +1,33 @@
+---
+CompileFlags:
+  CompilationDatabase: build
+  Add:
+    - -isystem
+    - /home/anupam/.local/vcpkg/installed/x64-linux/include
+    - -I/home/anupam/src/csrc/patchbay/include
+    - -Wall
+    - -Wextra
+    - -Wpedantic
+    - -Werror
+    - -Wshadow
+    - -Wconversion
+    - -Wformat=2
+    - -fstack-protector-strong
+    - -fstack-clash-protection
+    - -D_FORTIFY_SOURCE=2
+    - -fno-common
+    - -fPIE
+    - -fwrapv
+---
+If:
+  PathExclude: '.*\.c'
+CompileFlags:
+  Add:
+    - -std=c++20
+    # Use the GCC installation that provides libstdc++ headers on this host.
+    - --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13
+---
+If:
+  PathMatch: '.*\.c'
+CompileFlags:
+  Add: [-std=c11]

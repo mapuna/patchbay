@@ -1,0 +1,49 @@
+#ifndef PATCHBAY_SOURCE_ACQUISITION_DISPATCH_HPP
+#define PATCHBAY_SOURCE_ACQUISITION_DISPATCH_HPP
+
+#include <optional>
+#include <patchbay/identifiers.hpp>
+#include <patchbay/source_acquisition.hpp>
+#include <patchbay/source_assignment.hpp>
+#include <patchbay/upstream_attempt.hpp>
+#include <patchbay/upstream_observation.hpp>
+
+namespace patchbay {
+
+// Read the authorized attempt from the authority before dispatching. An
+// empty result means the request was rejected before calling the adapter.
+[[nodiscard]] inline std::optional<UpstreamObservation> dispatch_acquire(
+    SourceAcquisitionAdapter& adapter, const NodeId& local_node_id,
+    const NodeIncarnation&                local_incarnation,
+    const std::optional<UpstreamAttempt>& authorized_attempt,
+    const UpstreamAttempt&                requested_attempt) {
+    if (!authorized_attempt.has_value( ) ||
+        *authorized_attempt != requested_attempt) {
+        return std::nullopt;
+    }
+
+    const auto& assignment = authorized_attempt->assignment;
+    if (assignment.owner_id != local_node_id ||
+        assignment.owner_incarnation != local_incarnation) {
+        return std::nullopt;
+    }
+
+    // Preserve the original attempt before the call can affect the source.
+    UpstreamObservation unknown_outcome{requested_attempt,
+                                        UpstreamOutcomeUnknown{}};
+    try {
+        auto observation = adapter.acquire(requested_attempt);
+        if (observation.attempt != requested_attempt ||
+            observation.outcome.valueless_by_exception( )) {
+            return unknown_outcome;
+        }
+        return observation;
+    } catch (...) {
+        // The adapter may have opened the source before throwing.
+        return unknown_outcome;
+    }
+}
+
+}  // namespace patchbay
+
+#endif
