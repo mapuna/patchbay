@@ -34,8 +34,10 @@ enum class SessionReservationState : std::uint8_t {
     EXPIRED,
 };
 
-// Keep the reservation in the destination process that holds the slot.
-// Serialize changes there and measure expiry with that process's clock.
+/*
+ * keep the reservation in the destination process that holds the slot.
+ * serialize changes there and measure expiry with that process's clock.
+ */
 class SessionReservation {
 public:
     using Clock = std::chrono::steady_clock;
@@ -62,7 +64,7 @@ public:
                               SessionReservationState::CANCELLED);
     }
 
-    // Record expiry once the destination observes the deadline.
+    /* record expiry once the destination observes the deadline. */
     [[nodiscard]] SessionReservationState state_at(Clock::time_point now) {
         if (state == SessionReservationState::PENDING && now >= expires_at) {
             state = SessionReservationState::EXPIRED;

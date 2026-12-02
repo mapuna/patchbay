@@ -20,8 +20,10 @@ struct PeerFeedKey {
     bool operator==(const PeerFeedKey& other) const = default;
 };
 
-// Use a current route and a subscription already authorized by the host.
-// Clients on the same serving process can use one feed when their keys match.
+/*
+ * use a current route and a subscription already authorized by the host.
+ * clients on the same serving process can use one feed when their keys match.
+ */
 [[nodiscard]] inline std::optional<PeerFeedKey> make_peer_feed_key(
     const SourceRoute& route, const Subscription& subscription,
     const NodeId& serving_node_id, const NodeIncarnation& serving_incarnation) {

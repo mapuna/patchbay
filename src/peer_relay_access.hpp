@@ -10,8 +10,10 @@
 
 namespace patchbay {
 
-// Use the peer identity verified by authentication and membership. Read the
-// current stream and authorized relay from the source owner's state.
+/*
+ * use the peer identity verified by authentication and membership. read the
+ * current stream and authorized relay from the source owner's state.
+ */
 [[nodiscard]] inline bool may_open_peer_relay(
     const PeerFeedKey& request, const NodeId& authenticated_peer_id,
     const NodeIncarnation&               authenticated_peer_incarnation,

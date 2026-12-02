@@ -16,8 +16,10 @@ struct CountPlacementCandidate {
     bool        has_local_feed = false;
 };
 
-// Pass assigned source counts for source placement or active session counts
-// plus pending admissions for client placement, using only eligible nodes.
+/*
+ * pass assigned source counts for source placement or active session counts
+ * plus pending admissions for client placement, using only eligible nodes.
+ */
 [[nodiscard]] inline std::optional<NodeId> choose_least_loaded_node(
     std::span<const CountPlacementCandidate> eligible_nodes) {
     const auto BEST_CANDIDATE = std::ranges::min_element(

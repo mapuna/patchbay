@@ -6,21 +6,21 @@
 
 namespace patchbay {
 
-// The host resolves all references to the same logical source to this ID.
+/* the host resolves all references to the same logical source to this id. */
 struct SourceId {
     std::string value;
 
     auto operator<=>(const SourceId& other) const = default;
 };
 
-// A node keeps this ID when its process restarts.
+/* a node keeps this id when its process restarts. */
 struct NodeId {
     std::string value;
 
     auto operator<=>(const NodeId& other) const = default;
 };
 
-// One client can have several sessions, each with its own ID.
+/* one client can have several sessions, each with its own id. */
 struct SessionId {
     std::string value;
 

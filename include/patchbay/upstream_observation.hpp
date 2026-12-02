@@ -17,7 +17,7 @@ struct UpstreamReady {
 };
 
 struct UpstreamInactive {
-    // The adapter can use this reference to show that the session ended or
+    // the adapter can use this reference to show that the session ended or
     // that the attempt failed before opening one.
     std::string evidence_reference;
 };
@@ -25,8 +25,10 @@ struct UpstreamInactive {
 using UpstreamOutcome = std::variant<UpstreamOutcomeUnknown, UpstreamInProgress,
                                      UpstreamReady, UpstreamInactive>;
 
-// The authority checks that this attempt is still current before publishing
-// a ready stream.
+/*
+ * the authority checks that this attempt is still current before publishing
+ * a ready stream.
+ */
 struct UpstreamObservation {
     UpstreamAttempt attempt;
     UpstreamOutcome outcome;

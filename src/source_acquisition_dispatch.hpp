@@ -10,8 +10,10 @@
 
 namespace patchbay {
 
-// Read the authorized attempt from the authority before dispatching. An
-// empty result means the request was rejected before calling the adapter.
+/*
+ * read the authorized attempt from the authority before dispatching. an
+ * empty result means the request was rejected before calling the adapter.
+ */
 [[nodiscard]] inline std::optional<UpstreamObservation> dispatch_acquire(
     SourceAcquisitionAdapter& adapter, const NodeId& local_node_id,
     const NodeIncarnation&                local_incarnation,
@@ -28,7 +30,7 @@ namespace patchbay {
         return std::nullopt;
     }
 
-    // Preserve the original attempt before the call can affect the source.
+    // preserve the original attempt before the call can affect the source.
     UpstreamObservation unknown_outcome{
         .attempt = requested_attempt,
         .outcome = UpstreamOutcomeUnknown{ },
@@ -41,7 +43,7 @@ namespace patchbay {
         }
         return observation;
     } catch (...) {
-        // The adapter may have opened the source before throwing.
+        // the adapter may have opened the source before throwing.
         return unknown_outcome;
     }
 }

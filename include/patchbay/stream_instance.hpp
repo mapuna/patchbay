@@ -6,15 +6,17 @@
 
 namespace patchbay {
 
-// Each successful upstream open gets a fresh ID, including a reconnect by
-// the same owner under the same ownership generation.
+/*
+ * each successful upstream open gets a fresh id, including a reconnect by
+ * the same owner under the same ownership generation.
+ */
 struct StreamInstanceId {
     std::string value;
 
     bool operator==(const StreamInstanceId& other) const = default;
 };
 
-// Keep the assignment that was in effect when this stream opened.
+/* keep the assignment that was in effect when this stream opened. */
 struct StreamInstance {
     SourceAssignment assignment;
     StreamInstanceId stream_instance_id;

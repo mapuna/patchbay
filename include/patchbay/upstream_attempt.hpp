@@ -6,16 +6,20 @@
 
 namespace patchbay {
 
-// The authority allocates this ID before dispatching an upstream open.
-// Retries of the same open carry the original ID.
+/*
+ * the authority allocates this id before dispatching an upstream open.
+ * retries of the same open carry the original id.
+ */
 struct UpstreamAttemptId {
     std::string value;
 
     bool operator==(const UpstreamAttemptId& other) const = default;
 };
 
-// Keep the original assignment with the attempt so the authority can
-// reconcile its outcome after a change of owner.
+/*
+ * keep the original assignment with the attempt so the authority can
+ * reconcile its outcome after a change of owner.
+ */
 struct UpstreamAttempt {
     SourceAssignment  assignment;
     UpstreamAttemptId attempt_id;

@@ -15,7 +15,9 @@ Patchbay will be a C++20 library for distributing live streams across instances 
 | Serving node, client session, `SessionId` | The serving node holds the client's downstream connection and delivers its subscriptions. A `SessionId` identifies one client session. The same client can have several sessions, each with its own ID. |
 | `SessionGeneration` | A number that identifies a particular connection for the same session ID. A reconnect that starts a new connection gets a new generation. This lets the serving node tell which connection a delayed disconnect refers to. |
 | Session reservation, bind | The destination sets aside a slot for one incoming client connection. Binding is when the destination accepts that connection and uses the slot. The reservation can be used once, and the destination uses its own elapsed-time clock to decide when the slot expires. |
+| Active session table | The destination's record of accepted connections. It keeps the session ID and generation together so a disconnect applies to the right connection. |
 | Session load | The number of active connections plus the slots still reserved for incoming connections. The serving node uses this count to work out whether it can accept another client. |
+| Session destination | The node proposed for an incoming client. Patchbay chooses among nodes that are eligible and have room according to their reported counts. The destination checks its current count when it reserves the slot. |
 | `Subscription`, `RepresentationKey` | A subscription records which connection wants which source and in which form. The representation key identifies the form and its sharing rules. For example, blurred and unblurred versions of the video from one camera need different keys. The host authorizes the subscription before delivering it or sharing a relay. |
 | Peer relay | Forwarding the current stream from its owner to the node serving the client. The names `PeerFeedKey` and `PeerFeedInterest` use *feed* for the stream carried over that relay. |
 | Relay key, `PeerFeedKey` | Identifies the exact stream instance, representation, and receiving process so Patchbay can tell which subscribers can share the relay. A camera reconnect or a restart of the receiving process changes the key. |
@@ -26,9 +28,11 @@ Patchbay will be a C++20 library for distributing live streams across instances 
 
 ### Client Admission Examples
 
-Suppose node B has room for 10 client sessions and 9 are active. Alice and Bob ask to connect at about the same time. If B reserves its last slot for Alice, Bob can be placed on another node with room. While Alice is on her way, B has 9 active sessions and 1 pending reservation. After B binds her connection, it has 10 active sessions and 0 pending reservations. Its session load is 10 in both cases.
+Suppose node B has room for 10 client sessions and 9 are active. Alice and Bob ask to connect at about the same time. After B reserves its last slot for Alice, B has 9 active sessions and 1 pending reservation. A node C with 11 sessions and room for 12 is still a candidate for Bob. `choose_session_destination()` skips B, and C checks that its last slot is still free before reserving it for Bob. When B binds Alice's connection, it has 10 active sessions and 0 pending reservations. B's session load is 10 both before and after the bind.
 
 If Alice never arrives, her expired reservation drops out of B's session load and B can use the slot again. If she arrives after the deadline, B rejects the old reservation and she needs a fresh one. If Alice arrived in time and bound successfully, presenting that same reservation again cannot bind a second connection. `SessionReservation` handles those decisions for one slot, and `measure_session_load()` counts the slots in use or still reserved across a node.
+
+If B accepts Alice's reconnect as generation 2 before it receives the disconnect for generation 1, the active session table temporarily counts both connections. When the old disconnect arrives, B removes generation 1. Generation 2 stays active and still counts toward B's load.
 
 ### Shared Relay Lifetime
 
@@ -92,12 +96,14 @@ A standalone chat node and client will exercise the installed public interface i
 | [include/patchbay/upstream_observation.hpp](include/patchbay/upstream_observation.hpp) | `UpstreamObservation` records the adapter's result for an attempt. `ready_stream()` returns a stream instance when the adapter reports it ready. |
 | [include/patchbay/source_acquisition.hpp](include/patchbay/source_acquisition.hpp) | `SourceAcquisitionAdapter` is the interface the host implements to open, retire, and inspect an upstream attempt through its source protocol client. |
 | [include/patchbay/subscription.hpp](include/patchbay/subscription.hpp) | `Subscription` identifies a client connection by session ID and generation and pairs it with a source and representation key. |
+| [src/active_sessions.hpp](src/active_sessions.hpp) | `ActiveSessions` binds a reservation at its destination, counts the accepted connection, and releases its entry when that connection closes. |
 | [src/count_placement.hpp](src/count_placement.hpp) | `choose_least_loaded_node()` selects the eligible node with the lowest count, breaking ties by whether a node can reuse a stream it already receives and then by node ID. |
 | [src/peer_feed_interest.hpp](src/peer_feed_interest.hpp) | `PeerFeedInterest` uses numbered subscriber lists to report when the serving process starts or stops needing a relay. |
 | [src/peer_feed_key.hpp](src/peer_feed_key.hpp) | `make_peer_feed_key()` identifies a reusable relay for an authorized subscription and its remote route. |
 | [src/peer_relay_access.hpp](src/peer_relay_access.hpp) | `may_open_peer_relay()` checks that a relay request matches the verified peer, current stream, and authorized representation. |
 | [src/peer_relay_action.hpp](src/peer_relay_action.hpp) | `choose_peer_relay_action()` uses subscriber demand and the observed relay state to decide whether to open, close, inspect, or leave the relay alone. |
 | [src/session_load.hpp](src/session_load.hpp) | `measure_session_load()` counts active connections and pending reservations at a destination. `SessionLoad` checks whether another slot fits under the node's limit. |
+| [src/session_placement.hpp](src/session_placement.hpp) | `choose_session_destination()` skips full nodes and uses the count policy to propose a destination for a client. |
 | [src/session_reservation.hpp](src/session_reservation.hpp) | `SessionReservation` tracks a slot at the destination and accepts a matching bind or cancellation while it is pending and unexpired. |
 | [src/source_acquisition_dispatch.hpp](src/source_acquisition_dispatch.hpp) | `dispatch_acquire()` calls the adapter when the requested attempt matches the current authorization and belongs to the local process. It reports an unknown outcome if the adapter throws or returns an observation for a different attempt. |
 | [src/source_readiness.hpp](src/source_readiness.hpp) | `resolve_ready_stream()` returns a stream instance only when a ready observation matches the currently authorized attempt. |

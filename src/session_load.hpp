@@ -17,7 +17,7 @@ struct SessionLoad {
 
     [[nodiscard]] std::optional<std::size_t> total( ) const {
         constexpr auto MAX_COUNT = (std::numeric_limits<std::size_t>::max)( );
-        // Check for std::size_t overflow before adding the two counts.
+        // check for std::size_t overflow before adding the two counts.
         if (pending_reservations > MAX_COUNT - active_sessions) {
             return std::nullopt;
         }
@@ -30,9 +30,11 @@ struct SessionLoad {
     }
 };
 
-// Take both counts within one serialized admission decision at the destination.
-// Pass each reservation once. When a connection binds, the active count
-// accounts for its slot and the reservation stops counting as pending.
+/*
+ * take both counts within one serialized admission decision at the destination.
+ * pass each reservation once. when a connection binds, the active count
+ * accounts for its slot and the reservation stops counting as pending.
+ */
 [[nodiscard]] inline SessionLoad measure_session_load(
     std::size_t                                                 active_sessions,
     std::span<const std::reference_wrapper<SessionReservation>> reservations,

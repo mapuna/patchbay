@@ -22,8 +22,10 @@ enum class PeerRelayAction : std::uint8_t {
     INSPECT,
 };
 
-// Use the observed state of the same relay. Check an unfinished operation
-// before issuing another open or close for that relay.
+/*
+ * use the observed state of the same relay. check an unfinished operation
+ * before issuing another open or close for that relay.
+ */
 [[nodiscard]] inline PeerRelayAction choose_peer_relay_action(
     const PeerFeedInterest& interest, PeerRelayState state) {
     switch (state) {

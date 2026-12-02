@@ -21,15 +21,17 @@ enum class PeerFeedInterestResult : std::uint8_t {
     MISMATCHED_SUBSCRIPTION,
 };
 
-// One relay can serve several clients on this process. Track whether any
-// clients still need it so the relay can close after the last departure.
-// Keep the last revision while the feed is idle so a delayed subscriber
-// list cannot bring it back.
+/*
+ * one relay can serve several clients on this process. track whether any
+ * clients still need it so the relay can close after the last departure.
+ * keep the last revision while the feed is idle so a delayed subscriber
+ * list cannot bring it back.
+ */
 class PeerFeedInterest {
 public:
     explicit PeerFeedInterest(PeerFeedKey key) : feed_key(std::move(key)) {}
 
-    // Apply a complete snapshot of the feed's authorized subscribers.
+    /* apply a complete snapshot of the feed's authorized subscribers. */
     [[nodiscard]] PeerFeedInterestResult apply_snapshot(
         const PeerFeedKey& key, std::uint64_t revision,
         std::span<const Subscription> subscribers) {

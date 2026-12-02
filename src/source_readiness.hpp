@@ -8,7 +8,7 @@
 
 namespace patchbay {
 
-// Pass the currently authorized attempt from the committed source record.
+/* pass the currently authorized attempt from the committed source record. */
 [[nodiscard]] inline std::optional<StreamInstance> resolve_ready_stream(
     const std::optional<UpstreamAttempt>& current_attempt,
     const UpstreamObservation&            observation) {

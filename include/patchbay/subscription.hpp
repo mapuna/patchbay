@@ -8,16 +8,20 @@
 
 namespace patchbay {
 
-// A new connection for the same session gets a new generation. Repeating
-// admission for the same connection keeps its generation.
+/*
+ * a new connection for the same session gets a new generation. repeating
+ * admission for the same connection keeps its generation.
+ */
 struct SessionGeneration {
     std::uint64_t value = 0;
 
     auto operator<=>(const SessionGeneration& other) const = default;
 };
 
-// For a given source, use the same key only for outputs the host allows
-// clients to share.
+/*
+ * for a given source, use the same key only for outputs the host allows
+ * clients to share.
+ */
 struct RepresentationKey {
     std::string value;
 

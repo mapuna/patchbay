@@ -8,22 +8,24 @@
 
 namespace patchbay {
 
-// Each process start gets a new incarnation under the same node ID.
+/* each process start gets a new incarnation under the same node id. */
 struct NodeIncarnation {
     std::string value;
 
     bool operator==(const NodeIncarnation& other) const = default;
 };
 
-// The authority orders ownership changes for a source by generation.
+/* the authority orders ownership changes for a source by generation. */
 struct OwnershipGeneration {
     std::uint64_t value = 0;
 
     auto operator<=>(const OwnershipGeneration& other) const = default;
 };
 
-// An assignment records the intended owner. A grant authorizes the upstream
-// open, and the acquisition adapter reports when the stream is ready.
+/*
+ * an assignment records the intended owner. a grant authorizes the upstream
+ * open, and the acquisition adapter reports when the stream is ready.
+ */
 struct SourceAssignment {
     SourceId            source_id;
     NodeId              owner_id;

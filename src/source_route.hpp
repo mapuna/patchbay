@@ -21,8 +21,10 @@ struct SourceRoute {
     StreamInstance  stream;
 };
 
-// The caller supplies the current attempt and the observation for a source
-// the client is authorized to receive. An empty route means unavailable.
+/*
+ * the caller supplies the current attempt and the observation for a source
+ * the client is authorized to receive. an empty route means unavailable.
+ */
 [[nodiscard]] inline std::optional<SourceRoute> resolve_source_route(
     const NodeId& serving_node_id, const NodeIncarnation& serving_incarnation,
     const std::optional<UpstreamAttempt>&     current_attempt,
