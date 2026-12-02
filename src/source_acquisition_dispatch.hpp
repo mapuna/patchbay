@@ -29,8 +29,10 @@ namespace patchbay {
     }
 
     // Preserve the original attempt before the call can affect the source.
-    UpstreamObservation unknown_outcome{requested_attempt,
-                                        UpstreamOutcomeUnknown{}};
+    UpstreamObservation unknown_outcome{
+        .attempt = requested_attempt,
+        .outcome = UpstreamOutcomeUnknown{ },
+    };
     try {
         auto observation = adapter.acquire(requested_attempt);
         if (observation.attempt != requested_attempt ||

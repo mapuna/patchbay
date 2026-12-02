@@ -14,12 +14,21 @@ Patchbay will be a C++20 library for distributing live streams across instances 
 | Source owner, upstream connection | The source owner is the node assigned to read a source. The upstream connection is the session between that node and the origin that produces the stream, such as the owner's RTSP session with a camera. |
 | Serving node, client session, `SessionId` | The serving node holds the client's downstream connection and delivers its subscriptions. A `SessionId` identifies one client session. The same client can have several sessions, each with its own ID. |
 | `SessionGeneration` | A number that identifies a particular connection for the same session ID. A reconnect that starts a new connection gets a new generation. This lets the serving node tell which connection a delayed disconnect refers to. |
+| Session reservation, bind | The destination sets aside a slot for one incoming client connection. Binding is when the destination accepts that connection and uses the slot. The reservation can be used once, and the destination uses its own elapsed-time clock to decide when the slot expires. |
+| Session load | The number of active connections plus the slots still reserved for incoming connections. The serving node uses this count to work out whether it can accept another client. |
 | `Subscription`, `RepresentationKey` | A subscription records which connection wants which source and in which form. The representation key identifies the form and its sharing rules. For example, blurred and unblurred versions of the video from one camera need different keys. The host authorizes the subscription before delivering it or sharing a relay. |
 | Peer relay | Forwarding the current stream from its owner to the node serving the client. The names `PeerFeedKey` and `PeerFeedInterest` use *feed* for the stream carried over that relay. |
 | Relay key, `PeerFeedKey` | Identifies the exact stream instance, representation, and receiving process so Patchbay can tell which subscribers can share the relay. A camera reconnect or a restart of the receiving process changes the key. |
 | Relay demand, `PeerFeedInterest` | Whether the serving process still needs the relay. Each complete subscriber list has a revision number. A higher number means a newer list for that relay. |
+| Peer identity and relay access | The source owner checks which node and process asked for the relay, then checks whether that process has permission to receive the requested representation of the current stream. A node allowed to receive blurred video needs separate permission for unblurred video. |
 | Relay state and action | The state describes what the transport knows about the relay, such as whether it is open or still opening. The action tells the transport what to do next. The transport is the code that moves the stream between nodes. |
 | Source route | Where a serving node gets the current stream. A local route means this process owns the stream. A remote route means the serving node gets the stream from another node. An unavailable route means there is currently no stream this process can use. |
+
+### Client Admission Examples
+
+Suppose node B has room for 10 client sessions and 9 are active. Alice and Bob ask to connect at about the same time. If B reserves its last slot for Alice, Bob can be placed on another node with room. While Alice is on her way, B has 9 active sessions and 1 pending reservation. After B binds her connection, it has 10 active sessions and 0 pending reservations. Its session load is 10 in both cases.
+
+If Alice never arrives, her expired reservation drops out of B's session load and B can use the slot again. If she arrives after the deadline, B rejects the old reservation and she needs a fresh one. If Alice arrived in time and bound successfully, presenting that same reservation again cannot bind a second connection. `SessionReservation` handles those decisions for one slot, and `measure_session_load()` counts the slots in use or still reserved across a node.
 
 ### Shared Relay Lifetime
 
@@ -66,7 +75,7 @@ Keeping one active upstream session per logical source is a best-effort goal. Du
 
 ## Coordination and Placement
 
-The first iteration will balance assigned source counts and client session counts independently. Pending admissions, which reserve space for client sessions at their destination nodes, will count toward the session load. In `coordinator` mode, one logical coordinator will order placement changes. In `peer` mode, peers will propose placements and each source or session record will have a replicated authority in its assigned shard. Both modes will require TLS 1.3 or later on every connection between nodes, including consensus and stream relays. A later policy will account for bandwidth and compute, including the traffic added or removed when a move changes which nodes receive a relay.
+The first iteration will balance assigned source counts and session load independently. In `coordinator` mode, one logical coordinator will order placement changes. In `peer` mode, peers will propose placements and each source or session record will have a replicated authority in its assigned shard. Both modes will require TLS 1.3 or later on every connection between nodes, including consensus and stream relays. A later policy will account for bandwidth and compute, including the traffic added or removed when a move changes which nodes receive a relay.
 
 A standalone chat node and client will exercise the installed public interface in both modes. The example will let a user's outgoing messages enter through one node while another node delivers that user's subscriptions. The existing streaming core will use the same library with its own adapters.
 
@@ -86,16 +95,21 @@ A standalone chat node and client will exercise the installed public interface i
 | [src/count_placement.hpp](src/count_placement.hpp) | `choose_least_loaded_node()` selects the eligible node with the lowest count, breaking ties by whether a node can reuse a stream it already receives and then by node ID. |
 | [src/peer_feed_interest.hpp](src/peer_feed_interest.hpp) | `PeerFeedInterest` uses numbered subscriber lists to report when the serving process starts or stops needing a relay. |
 | [src/peer_feed_key.hpp](src/peer_feed_key.hpp) | `make_peer_feed_key()` identifies a reusable relay for an authorized subscription and its remote route. |
+| [src/peer_relay_access.hpp](src/peer_relay_access.hpp) | `may_open_peer_relay()` checks that a relay request matches the verified peer, current stream, and authorized representation. |
 | [src/peer_relay_action.hpp](src/peer_relay_action.hpp) | `choose_peer_relay_action()` uses subscriber demand and the observed relay state to decide whether to open, close, inspect, or leave the relay alone. |
+| [src/session_load.hpp](src/session_load.hpp) | `measure_session_load()` counts active connections and pending reservations at a destination. `SessionLoad` checks whether another slot fits under the node's limit. |
+| [src/session_reservation.hpp](src/session_reservation.hpp) | `SessionReservation` tracks a slot at the destination and accepts a matching bind or cancellation while it is pending and unexpired. |
 | [src/source_acquisition_dispatch.hpp](src/source_acquisition_dispatch.hpp) | `dispatch_acquire()` calls the adapter when the requested attempt matches the current authorization and belongs to the local process. It reports an unknown outcome if the adapter throws or returns an observation for a different attempt. |
 | [src/source_readiness.hpp](src/source_readiness.hpp) | `resolve_ready_stream()` returns a stream instance only when a ready observation matches the currently authorized attempt. |
 | [src/source_route.hpp](src/source_route.hpp) | `resolve_source_route()` tells a serving process whether a ready stream is local, remote, or unavailable. A route identifies the stream and the owning process. |
 
-## Build Setup
+## Build and Installation
 
-Configure the C++20 project from the repository root with the toolchain in your centralized vcpkg installation.
+Follow the platform setup and install commands for Linux, Windows, or macOS. [Build Dependencies](DEPENDENCIES.md)
 
-```sh
-cmake -S . -B build \
-  -DCMAKE_TOOLCHAIN_FILE="$HOME/.local/vcpkg/scripts/buildsystems/vcpkg.cmake"
+Set `CMAKE_PREFIX_PATH` to the resulting install directory when configuring the host. The CMake target `patchbay::patchbay` gives the host the public include directory and requires C++20 for code that uses it.
+
+```cmake
+find_package(patchbay CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE patchbay::patchbay)
 ```

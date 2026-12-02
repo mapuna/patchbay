@@ -38,12 +38,14 @@ struct SourceRoute {
 
     const auto& assignment = stream->assignment;
     if (assignment.owner_id != serving_node_id) {
-        return SourceRoute{SourceRouteKind::REMOTE, std::move(*stream)};
+        return SourceRoute{.kind   = SourceRouteKind::REMOTE,
+                           .stream = std::move(*stream)};
     }
     if (assignment.owner_incarnation != serving_incarnation) {
         return std::nullopt;
     }
-    return SourceRoute{SourceRouteKind::LOCAL, std::move(*stream)};
+    return SourceRoute{.kind   = SourceRouteKind::LOCAL,
+                       .stream = std::move(*stream)};
 }
 
 }  // namespace patchbay

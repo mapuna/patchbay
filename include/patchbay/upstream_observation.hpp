@@ -34,8 +34,9 @@ struct UpstreamObservation {
     [[nodiscard]] std::optional<StreamInstance> ready_stream( ) const {
         if (const auto* ready = std::get_if<UpstreamReady>(&outcome);
             ready != nullptr) {
-            return StreamInstance{attempt.assignment,
-                                  ready->stream_instance_id};
+            return StreamInstance{
+                .assignment         = attempt.assignment,
+                .stream_instance_id = ready->stream_instance_id};
         }
         return std::nullopt;
     }

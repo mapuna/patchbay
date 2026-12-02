@@ -34,8 +34,12 @@ struct PeerFeedKey {
         return std::nullopt;
     }
 
-    return PeerFeedKey{route.stream, subscription.representation_key,
-                       serving_node_id, serving_incarnation};
+    return PeerFeedKey{
+        .stream              = route.stream,
+        .representation_key  = subscription.representation_key,
+        .serving_node_id     = serving_node_id,
+        .serving_incarnation = serving_incarnation,
+    };
 }
 
 }  // namespace patchbay
