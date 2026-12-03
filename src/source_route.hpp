@@ -1,3 +1,14 @@
+/*
+ * find a route from a serving process to a client's authorized source.
+ * resolve the current ready stream from the attempt and observation, then
+ * return a remote route for another owner node or a local route for this
+ * process. return an empty route if the current stream is unavailable or
+ * the assignment names a different incarnation of this node.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_SOURCE_ROUTE_HPP
 #define PATCHBAY_SOURCE_ROUTE_HPP
 

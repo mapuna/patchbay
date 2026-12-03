@@ -1,3 +1,14 @@
+/*
+ * count accepted client connections on one destination process. to bind,
+ * verify the destination and insert the session id and generation before
+ * consuming its reservation. remove the new entry if the reservation rejects
+ * the bind. closing removes only the specified generation, so a delayed
+ * disconnect leaves a replacement connection in the count.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_ACTIVE_SESSIONS_HPP
 #define PATCHBAY_ACTIVE_SESSIONS_HPP
 

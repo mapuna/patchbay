@@ -1,3 +1,14 @@
+/*
+ * identify logical sources, nodes, and client sessions across connections.
+ * each type wraps a string so callers can compare and order ids of the same
+ * kind without mixing them. the host maps aliases for one source to the same
+ * id, a node keeps its id across restarts, and a client can hold several
+ * sessions with distinct ids.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_IDENTIFIERS_HPP
 #define PATCHBAY_IDENTIFIERS_HPP
 

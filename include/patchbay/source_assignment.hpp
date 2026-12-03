@@ -1,3 +1,13 @@
+/*
+ * record the intended owner of a source as a node id, process incarnation,
+ * and ownership generation. the incarnation distinguishes a restarted
+ * process under the same node id. comparable generations order ownership
+ * changes for that source, and assignment equality checks all fields.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_SOURCE_ASSIGNMENT_HPP
 #define PATCHBAY_SOURCE_ASSIGNMENT_HPP
 

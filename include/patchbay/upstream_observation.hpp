@@ -1,3 +1,14 @@
+/*
+ * record what the host adapter observed for a specific upstream attempt.
+ * the outcome can be unknown, in progress, ready with a stream id, or inactive
+ * with an evidence reference. extracting a ready stream pairs that id with
+ * the attempt's original assignment. the caller checks that the attempt is
+ * current before publishing the stream.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_UPSTREAM_OBSERVATION_HPP
 #define PATCHBAY_UPSTREAM_OBSERVATION_HPP
 

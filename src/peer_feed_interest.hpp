@@ -1,3 +1,14 @@
+/*
+ * track whether one receiving process still needs a shared peer relay.
+ * apply a complete subscriber list when its relay, source, and representation
+ * match and its revision is newer than any already applied. report when the
+ * list becomes empty or gains its first subscriber. keep the latest revision
+ * after demand ends so a delayed list cannot bring it back.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_PEER_FEED_INTEREST_HPP
 #define PATCHBAY_PEER_FEED_INTEREST_HPP
 

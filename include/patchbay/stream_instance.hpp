@@ -1,3 +1,13 @@
+/*
+ * identify the stream produced by one successful upstream open. keep the
+ * original source assignment alongside a fresh stream id so a reconnect
+ * under the same assignment still produces a distinct stream. equality checks
+ * both the assignment and the stream id.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_STREAM_INSTANCE_HPP
 #define PATCHBAY_STREAM_INSTANCE_HPP
 

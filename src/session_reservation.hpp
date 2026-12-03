@@ -1,3 +1,14 @@
+/*
+ * hold one slot for a specific client connection at a destination process.
+ * a matching key can bind or cancel the slot while it is pending and before
+ * its deadline. observing a pending reservation at or after that deadline
+ * marks it expired. the destination supplies its own steady clock time and
+ * serializes changes to the reservation.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_SESSION_RESERVATION_HPP
 #define PATCHBAY_SESSION_RESERVATION_HPP
 

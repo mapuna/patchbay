@@ -1,3 +1,13 @@
+/*
+ * identify an authorized attempt to open an upstream connection. the authority
+ * allocates the attempt id before dispatch, and each retry carries the same id
+ * and original assignment. equality checks both fields so a reply can be
+ * matched to its attempt even after the owner changes.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_UPSTREAM_ATTEMPT_HPP
 #define PATCHBAY_UPSTREAM_ATTEMPT_HPP
 

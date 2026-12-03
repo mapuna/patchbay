@@ -1,3 +1,13 @@
+/*
+ * measure the slots in use at a destination. start with its active connection
+ * count and add only reservations still pending at the supplied clock time.
+ * a bind moves one slot from pending to active. a new slot fits only when
+ * the sum is representable and falls below the configured limit.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_SESSION_LOAD_HPP
 #define PATCHBAY_SESSION_LOAD_HPP
 

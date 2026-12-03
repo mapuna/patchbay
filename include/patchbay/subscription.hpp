@@ -1,3 +1,13 @@
+/*
+ * identify a client's request for one representation of a source. the session
+ * id and generation name the exact connection, so a reconnect can carry its
+ * own subscriptions. the host gives outputs the same representation key only
+ * when clients may share them. subscriptions compare and order by all fields.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_SUBSCRIPTION_HPP
 #define PATCHBAY_SUBSCRIPTION_HPP
 

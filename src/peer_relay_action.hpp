@@ -1,3 +1,13 @@
+/*
+ * choose the transport's next action for one peer relay from demand and the
+ * observed state. open a closed relay when clients need it, or close an open
+ * relay when the last client leaves. if an operation is unfinished or its
+ * outcome is unknown, inspect before issuing another open or close.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_PEER_RELAY_ACTION_HPP
 #define PATCHBAY_PEER_RELAY_ACTION_HPP
 

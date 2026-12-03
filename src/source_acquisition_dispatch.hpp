@@ -1,3 +1,14 @@
+/*
+ * hand an upstream open to the host adapter after checking that the request
+ * matches the current authorized attempt and names the local owner process.
+ * a failed check returns an empty result before the call. after dispatch,
+ * an exception or unusable reply leaves the outcome unknown, so preserve
+ * the original attempt for reconciliation.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_SOURCE_ACQUISITION_DISPATCH_HPP
 #define PATCHBAY_SOURCE_ACQUISITION_DISPATCH_HPP
 

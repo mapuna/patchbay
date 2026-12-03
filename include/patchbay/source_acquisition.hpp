@@ -1,3 +1,14 @@
+/*
+ * define the operations the host implements with its upstream protocol
+ * client. acquire starts an authorized open, retire starts or reconciles
+ * its closure, and inspect reports the state of the specified attempt.
+ * each call returns an observation. a repeated acquire reports the outcome
+ * of the original open, including an unknown outcome if necessary.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_SOURCE_ACQUISITION_HPP
 #define PATCHBAY_SOURCE_ACQUISITION_HPP
 

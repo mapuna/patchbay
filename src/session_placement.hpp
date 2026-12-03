@@ -1,3 +1,14 @@
+/*
+ * propose a destination for an incoming client from eligible nodes and their
+ * reported loads. discard any node whose active and pending counts would
+ * overflow or whose total has reached its limit. rank the rest by load,
+ * stream reuse, and node id. the chosen destination checks its current
+ * capacity when asked to reserve the slot.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_SESSION_PLACEMENT_HPP
 #define PATCHBAY_SESSION_PLACEMENT_HPP
 

@@ -1,3 +1,15 @@
+/*
+ * identify a peer relay that clients on one receiving process may share.
+ * build the key from a current remote route and a subscription the host has
+ * already authorized. require the route to serve the requested source from
+ * another node. the key includes the stream instance, representation, and
+ * receiving node and incarnation. an upstream reconnect or a restart of
+ * the receiver changes that key.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_PEER_FEED_KEY_HPP
 #define PATCHBAY_PEER_FEED_KEY_HPP
 

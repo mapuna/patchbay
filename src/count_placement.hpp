@@ -1,3 +1,13 @@
+/*
+ * choose an eligible node from load counts supplied by the caller. the
+ * lowest count wins. at equal counts, prefer a node that can reuse a stream
+ * it already receives, then use node id to break any remaining tie. an
+ * empty candidate list produces no choice.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_COUNT_PLACEMENT_HPP
 #define PATCHBAY_COUNT_PLACEMENT_HPP
 

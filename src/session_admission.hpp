@@ -1,3 +1,15 @@
+/*
+ * book client slots at the destination and track them through bind, cancel,
+ * expiry, and disconnect. verify the destination node and incarnation, then
+ * check active connections and unexpired reservations under the same mutex
+ * that protects updates to both counts. keep accepted bookings and capacity
+ * refusals for the life of the process so a retry can recover the outcome
+ * without extending the deadline or taking another slot.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_SESSION_ADMISSION_HPP
 #define PATCHBAY_SESSION_ADMISSION_HPP
 

@@ -1,3 +1,14 @@
+/*
+ * decide whether the source owner may open a requested peer relay. check
+ * that the request names the authenticated receiving node and incarnation,
+ * that the stream is current, and that the receiver is another node. the
+ * request must then match the owner's authorized relay key, including the
+ * permitted representation.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
 #ifndef PATCHBAY_PEER_RELAY_ACCESS_HPP
 #define PATCHBAY_PEER_RELAY_ACCESS_HPP
 
