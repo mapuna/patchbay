@@ -3,8 +3,8 @@
  * expiry, and disconnect. verify the destination node and incarnation, then
  * check active connections and unexpired reservations under the same mutex
  * that protects updates to both counts. keep accepted bookings and capacity
- * refusals for the life of the process so a retry can recover the outcome
- * without extending the deadline or taking another slot.
+ * refusals for the life of the process so a retry can recover the outcome.
+ * inspect a retained decision using its original deadline.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -74,23 +74,15 @@ public:
     /* record a new decision or report the current disposition of an old one. */
     [[nodiscard]] SessionBookingResult reserve(
         const SessionReservationKey& key) {
-        if (key.serving_node_id != node_id ||
-            key.serving_incarnation != incarnation) {
+        if (!is_destination(key)) {
             return SessionReservationRefusal::WRONG_DESTINATION;
         }
 
         const std::scoped_lock LOCK(mutex);
-        const auto             NOW = Clock::now( );
-        const auto POSITION        = bookings.find(key.reservation_id.value);
-        if (POSITION != bookings.end( )) {
-            auto& booking = POSITION->second;
-            if (booking.key != key) {
-                return SessionReservationRefusal::ID_CONFLICT;
-            }
-            if (booking.reservation.has_value( )) {
-                return booking.reservation->state_at(NOW);
-            }
-            return SessionReservationRefusal::FULL;
+        const auto             NOW    = Clock::now( );
+        const auto             RESULT = lookup_booking(key, NOW);
+        if (RESULT.has_value( )) {
+            return *RESULT;
         }
 
         if (!measure_load(NOW).has_room(session_limit)) {
@@ -114,6 +106,17 @@ public:
             throw;
         }
         return SessionReservationState::PENDING;
+    }
+
+    /* report a retained decision or return empty if the id is unknown. */
+    [[nodiscard]] std::optional<SessionBookingResult> inspect(
+        const SessionReservationKey& key) {
+        if (!is_destination(key)) {
+            return SessionReservationRefusal::WRONG_DESTINATION;
+        }
+
+        const std::scoped_lock LOCK(mutex);
+        return lookup_booking(key, Clock::now( ));
     }
 
     /*
@@ -154,6 +157,28 @@ private:
         SessionReservationKey             key;
         std::optional<SessionReservation> reservation;
     };
+
+    [[nodiscard]] bool is_destination(const SessionReservationKey& key) const {
+        return key.serving_node_id == node_id &&
+               key.serving_incarnation == incarnation;
+    }
+
+    /* use the same recorded result for a retry and an inspection. */
+    [[nodiscard]] std::optional<SessionBookingResult> lookup_booking(
+        const SessionReservationKey& key, Clock::time_point now) {
+        const auto POSITION = bookings.find(key.reservation_id.value);
+        if (POSITION == bookings.end( )) {
+            return std::nullopt;
+        }
+        auto& booking = POSITION->second;
+        if (booking.key != key) {
+            return SessionReservationRefusal::ID_CONFLICT;
+        }
+        if (booking.reservation.has_value( )) {
+            return booking.reservation->state_at(now);
+        }
+        return SessionReservationRefusal::FULL;
+    }
 
     [[nodiscard]] SessionReservation* find_reservation(
         const SessionReservationKey& key) {
