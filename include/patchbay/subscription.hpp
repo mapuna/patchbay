@@ -1,6 +1,6 @@
 /*
  * identify a client's request for one representation of a source. the session
- * id and generation name the exact connection, so a reconnect can carry its
+ * id and generation name the exact admitted run, so a replacement can carry its
  * own subscriptions. the host gives outputs the same representation key only
  * when clients may share them. subscriptions compare and order by all fields.
  *
@@ -19,8 +19,8 @@
 namespace patchbay {
 
 /*
- * a new connection for the same session gets a new generation. repeating
- * admission for the same connection keeps its generation.
+ * a replacement run of the same host session gets a new generation.
+ * repeating admission for the same run keeps its generation.
  */
 struct SessionGeneration {
     std::uint64_t value = 0;

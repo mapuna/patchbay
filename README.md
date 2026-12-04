@@ -1,6 +1,19 @@
 # Patchbay
 
-Patchbay will be an embeddable C++20 library for building distributed applications and moving existing single-process applications across multiple nodes. Patchbay will coordinate placement and routes while the host supplies its own protocols and application logic. The work of reading sources can be placed independently of the work of serving clients, and a node can do both jobs.
+Patchbay is an embeddable C++20 library for building distributed applications and moving existing single-process applications across multiple nodes. Its in-memory core coordinates placement and routes while the host supplies its own protocols and application logic. The work of reading sources can be placed independently of the work of serving clients, and a node can do both jobs.
+
+## In-Memory Core
+
+Use `patchbay::InMemoryCore` from `<patchbay/core.hpp>` to run the placement and admission protocol inside one process. The host owns source and sink lifecycles, supplies verified node identities, and authorizes each requested source and representation. A node's configured session limit applies to active sessions plus unexpired reservations. Source placement uses a separate count of assigned sources.
+
+1. Join a node with its cluster, coordination mode, stable node ID, and current process incarnation. Use `read_node()` to check its source, active-session, and reservation counts. Draining excludes it from new placements. It can leave once its assignments, active sessions, and pending reservations are gone.
+2. Obtain a `ClientSessionAdmission` from `client_admission()`. Reserve with a request ID and a session ID and generation. Supply an eligible-node list to limit where the work can run. Present the cluster-scoped ticket to a binding handle at the selected node. Call `cancel_session()` if the host abandons the ticket before bind. Close or destroy a bound handle to release capacity when the host ends the session. A replacement gets a new generation, so a delayed close releases only the earlier session's slot.
+3. Register a source using a nonsecret catalog reference the host can resolve. Patchbay exposes that reference as `SourceSnapshot::definition` in source and directory reads. Use `place_source()` with the eligible nodes, authorize an attempt, and pass it through the host adapter with `dispatch_source_acquisition()`. Pass its returned observation directly to `record_observation()`. It carries the revision at which the adapter was called. A current ready result makes the stream available. Read the source directory with its last cursor to find changed records, including removals.
+4. For a bound session, use `set_subscriptions()` to replace its authorized set and `read_subscriptions()` to check each current route. A node serving two clients that request the same remote stream and representation gets one relay demand with two subscribers. The owner can use `peer_relay_allowed()` with the verified receiving process, current stream, and requested representation.
+5. To hand a source off, call `begin_retirement()` to withdraw the current route and dispatch retirement for that attempt. Record confirmed inactivity before placing the source on a replacement node. The replacement gets a new ownership generation and its upstream open gets a fresh attempt ID and stream instance ID. Existing client sockets stay on their serving nodes. New admissions and reconnects use the latest counts.
+6. To remove a source, call `remove_source()` to withdraw its route. If an attempt is outstanding, the record shows `removal_pending` and retains the attempt for the host to retire or inspect. A current observation of confirmed inactivity finishes removal. The host continues to own its catalog entry.
+
+The in-memory core accepts both coordination-mode configurations and keeps its state for the life of the core. Distributed authority, node-to-node transport, election, and live peer relays are later stages. Source placement is host-driven. An unresolved upstream outcome keeps the current attempt fenced until the adapter can establish inactivity.
 
 ## API Terminology
 
@@ -12,9 +25,11 @@ Patchbay will be an embeddable C++20 library for building distributed applicatio
 | Node, `NodeId`, `NodeIncarnation` | A node is a running instance of the host. Its configured `NodeId` stays the same across restarts. Each process start gets a new `NodeIncarnation`, so the cluster can distinguish messages from the previous process. Give distinct nodes distinct `NodeId` values. |
 | Logical source, `SourceId` | The input a client subscribes to, such as the video from one camera or the output of one inference request. The host maps every reference to that input to the same `SourceId`, which survives reconnects. Independent inference requests can share an HTTP endpoint and still have different source IDs. |
 | Source owner, upstream connection | The source owner is the node assigned to read a source. The upstream connection is the session between that node and the origin that produces the stream, such as the owner's RTSP session with a camera. |
-| Serving node, client session, `SessionId` | The serving node holds the client's downstream connection and delivers its subscriptions. A `SessionId` identifies one client session. The same client can have several sessions, each with its own ID. |
-| `SessionGeneration` | A number that identifies a particular connection for the same session ID. A reconnect that starts a new connection gets a new generation. This lets the serving node tell which connection a delayed disconnect refers to. |
-| Session reservation, bind | The destination sets aside a slot for one incoming client connection. Binding is when the destination accepts that connection and uses the slot. The reservation can be used once, and the destination uses its own elapsed-time clock to decide when the slot expires. |
+| Serving node, client session, `SessionId` | The serving node runs the host's egress work and delivers its subscriptions. A session can represent a connection, a recording job, or a group of subscriptions that must stay together. A `SessionId` identifies one such unit. |
+| `SessionGeneration` | A number that distinguishes successive runs of the same session. The host supplies a new generation when it starts a replacement connection or job, so that a delayed close applies to the earlier run. |
+| Session reservation, bind | The destination sets aside a slot for one host session. Binding consumes that reservation once. The destination uses its own elapsed-time clock to decide when the slot expires. |
+| Public client admission, `ClientSessionAdmission` | The installed contract for requesting or cancelling a ticket, reconciling a request by ID, and preparing a binding at the destination. The host authorizes and starts its own egress work. |
+| Client bind handle, `ClientSessionBinding` | The handle for one authorized host session. Close or destruction releases its bound slot. The host retains control of the connection or job. |
 | Active session table | The destination's record of accepted connections. It keeps the session ID and generation together so a disconnect applies to the right connection. |
 | Session load | The number of active connections plus the slots still reserved for incoming connections. The serving node uses this count to work out whether it can accept another client. |
 | Session destination | The node proposed for an incoming client. Patchbay chooses among nodes that are eligible and have room according to their reported counts. The destination checks its current count when it reserves the slot. |
@@ -39,9 +54,15 @@ Patchbay will be an embeddable C++20 library for building distributed applicatio
 
 ### Client Admission Examples
 
+Alice's host supplies a request ID and her session identity, including the connection generation. A successful reserve returns a `SessionAdmissionTicket` naming the destination process and the reservation to present there. If a reply is lost, the host repeats the same admission request. The public contract distinguishes a ticket that can be presented for bind from a report that the connection already bound. At the destination the host gives each authenticated socket its own binding handle, so a retry on Alice's socket can recover its acknowledgement.
+
 Suppose node B has room for 10 client sessions and 9 are active. Alice and Bob ask to connect at about the same time, and both bookings reach B. If B handles Alice's request first, it has 9 active sessions and 1 pending reservation when it checks Bob's request, so it returns `FULL`. A node C with 11 sessions and room for 12 is still a candidate for Bob. The coordination backend will record a new booking for C before asking C to reserve the slot. When B binds Alice's connection, it has 10 active sessions and 0 pending reservations.
 
 If B's reply to Alice is lost, repeating her booking returns the current state of her original reservation. While it is pending, the retry keeps the original deadline. If Alice binds in time, B reports `BOUND` even after she disconnects. If her reservation expires before she binds, B reports `EXPIRED` and can use the slot for a fresh booking. A repeated refusal for Bob's old ID still returns `FULL` even if a slot has since opened. B retains these decisions for the life of the process so delayed retries cannot create a new reservation.
+
+If B leaves after Alice's reservation expires and rejoins with a new process incarnation, a fresh request can select the new process. Alice must present the new ticket because the original ticket names the retired process.
+
+If an SFU changes its mind about an FFmpeg recording job before binding, it cancels the unused ticket to free the slot. If binding has already won, cancellation reports `ALREADY_BOUND`. The SFU stops its own job and closes the binding when that session ends. Camera URLs and credentials stay with the SFU.
 
 `resolve_session_ingress()` uses the authority's current booking and the recorded reply from the authenticated destination. After B's matching `PENDING` reply is recorded, it gives ingress Alice's exact reservation key. A recorded `BOUND` result tells ingress that the bind already happened. If the reply is missing, refers to another booking, or reports that it reached the wrong process, ingress must reconcile the original booking. A matching `FULL`, `CANCELLED`, or `EXPIRED` reply lets the helper propose another eligible node, such as C for Bob. The authority must commit a fresh booking and record that node's reply before ingress can use the new route.
 
@@ -120,6 +141,8 @@ The existing streaming core will use the library through its own adapters. Once 
 
 | File | Data or Operation |
 | --- | --- |
+| [include/patchbay/client_admission.hpp](include/patchbay/client_admission.hpp) | Defines the portable request, ticket, and outcomes for public client admission, plus the service and per-connection bind and close interfaces. |
+| [include/patchbay/core.hpp](include/patchbay/core.hpp) | Exposes the in-memory core, its node and source lifecycle, and its subscription, route, and relay decisions. |
 | [include/patchbay/identifiers.hpp](include/patchbay/identifiers.hpp) | `SourceId`, `NodeId`, and `SessionId` distinguish the logical source, the stable node, and the client session. |
 | [include/patchbay/source_assignment.hpp](include/patchbay/source_assignment.hpp) | `SourceAssignment` records the intended owner, its process incarnation, and the source ownership generation. |
 | [include/patchbay/upstream_attempt.hpp](include/patchbay/upstream_attempt.hpp) | `UpstreamAttempt` keeps the attempt ID and original assignment together so replies and retries can refer to the same open. |
@@ -129,6 +152,10 @@ The existing streaming core will use the library through its own adapters. Once 
 | [include/patchbay/subscription.hpp](include/patchbay/subscription.hpp) | `Subscription` identifies a client connection by session ID and generation and pairs it with a source and representation key. |
 | [src/active_sessions.hpp](src/active_sessions.hpp) | `ActiveSessions` binds a reservation at its destination, counts the accepted connection, and releases its entry when that connection closes. |
 | [src/count_placement.hpp](src/count_placement.hpp) | `choose_least_loaded_node()` selects the eligible node with the lowest count, breaking ties by whether a node can reuse a stream it already receives and then by node ID. |
+| [src/core.cpp](src/core.cpp) | Tracks exact node incarnations, applies subscription revisions, and resolves local and remote routes and relay demand. |
+| [src/core_client_admission.cpp](src/core_client_admission.cpp) | Connects the installed client API to the local booking and ingress protocol. Reconciles request retries and releases the exact socket's subscriptions on close. |
+| [src/core_sources.cpp](src/core_sources.cpp) | Registers and places sources, advances the source directory, and coordinates upstream authorization, dispatch, retirement, and handoff. |
+| [src/core_state.hpp](src/core_state.hpp) | Holds the shared records and synchronizes the updates used by the in-memory core. |
 | [src/local_session_admission.hpp](src/local_session_admission.hpp) | `admit_local_session()` proposes and delivers bookings, advances past definitive refusals, and returns a route or the key to reconcile. |
 | [src/peer_feed_interest.hpp](src/peer_feed_interest.hpp) | `PeerFeedInterest` uses numbered subscriber lists to report when the serving process starts or stops needing a relay. |
 | [src/peer_feed_key.hpp](src/peer_feed_key.hpp) | `make_peer_feed_key()` identifies a reusable relay for an authorized subscription and its remote route. |
@@ -148,14 +175,17 @@ The existing streaming core will use the library through its own adapters. Once 
 | [src/source_acquisition_dispatch.hpp](src/source_acquisition_dispatch.hpp) | `dispatch_acquire()` calls the adapter when the requested attempt matches the current authorization and belongs to the local process. It reports an unknown outcome if the adapter throws or returns an observation for a different attempt. |
 | [src/source_readiness.hpp](src/source_readiness.hpp) | `resolve_ready_stream()` returns a stream instance only when a ready observation matches the currently authorized attempt. |
 | [src/source_route.hpp](src/source_route.hpp) | `resolve_source_route()` tells a serving process whether a ready stream is local, remote, or unavailable. A route identifies the stream and the owning process. |
+| [tests/admission.cpp](tests/admission.cpp) | Exercises delayed source observations, removal during acquisition, cluster-scoped tickets, and concurrent cancel and bind through the public API. |
 
 ## Build and Installation
 
 Follow the platform setup and install commands for Linux, Windows, or macOS. [Build Dependencies](DEPENDENCIES.md)
 
-Set `CMAKE_PREFIX_PATH` to the resulting install directory when configuring the host. The CMake target `patchbay::patchbay` gives the host the public include directory and requires C++20 for code that uses it.
+Set `CMAKE_PREFIX_PATH` to the resulting install directory when configuring the host. The CMake target `patchbay::patchbay` links the static library, supplies the public include directory, and requires C++20 for code that uses it.
 
 ```cmake
 find_package(patchbay CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE patchbay::patchbay)
 ```
+
+Set `PATCHBAY_BUILD_TESTS=ON` when configuring Patchbay to enable the admission regression suite. Build the project and use `ctest --test-dir build --output-on-failure` to run it from the source directory.

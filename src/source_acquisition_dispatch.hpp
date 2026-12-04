@@ -21,6 +21,30 @@
 
 namespace patchbay {
 
+using SourceAdapterOperation =
+    UpstreamObservation (SourceAcquisitionAdapter::*)(const UpstreamAttempt&);
+
+/* preserve the attempt before the adapter can perform a physical effect. */
+[[nodiscard]] inline UpstreamObservation observe_upstream(
+    SourceAcquisitionAdapter& adapter, SourceAdapterOperation operation,
+    const UpstreamAttempt& attempt) {
+    UpstreamObservation unknown{
+        .attempt = attempt,
+        .outcome = UpstreamOutcomeUnknown{ },
+    };
+    try {
+        auto observation = (adapter.*operation)(attempt);
+        if (observation.attempt != attempt ||
+            observation.outcome.valueless_by_exception( )) {
+            return unknown;
+        }
+        return observation;
+    } catch (...) {
+        // the adapter may have acted before reporting the result
+        return unknown;
+    }
+}
+
 /*
  * read the authorized attempt from the authority before dispatching. an
  * empty result means the request was rejected before calling the adapter.
@@ -41,22 +65,8 @@ namespace patchbay {
         return std::nullopt;
     }
 
-    // preserve the original attempt before the call can affect the source.
-    UpstreamObservation unknown_outcome{
-        .attempt = requested_attempt,
-        .outcome = UpstreamOutcomeUnknown{ },
-    };
-    try {
-        auto observation = adapter.acquire(requested_attempt);
-        if (observation.attempt != requested_attempt ||
-            observation.outcome.valueless_by_exception( )) {
-            return unknown_outcome;
-        }
-        return observation;
-    } catch (...) {
-        // the adapter may have opened the source before throwing.
-        return unknown_outcome;
-    }
+    return observe_upstream(adapter, &SourceAcquisitionAdapter::acquire,
+                            requested_attempt);
 }
 
 }  // namespace patchbay

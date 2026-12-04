@@ -12,6 +12,7 @@
 #ifndef PATCHBAY_UPSTREAM_OBSERVATION_HPP
 #define PATCHBAY_UPSTREAM_OBSERVATION_HPP
 
+#include <cstdint>
 #include <optional>
 #include <patchbay/stream_instance.hpp>
 #include <patchbay/upstream_attempt.hpp>
@@ -28,8 +29,8 @@ struct UpstreamReady {
 };
 
 struct UpstreamInactive {
-    // the adapter can use this reference to show that the session ended or
-    // that the attempt failed before opening one.
+    // use a nonsecret reference to evidence that the session ended or the
+    // attempt failed before opening one.
     std::string evidence_reference;
 };
 
@@ -43,6 +44,8 @@ using UpstreamOutcome = std::variant<UpstreamOutcomeUnknown, UpstreamInProgress,
 struct UpstreamObservation {
     UpstreamAttempt attempt;
     UpstreamOutcome outcome;
+    // set by the core when dispatching. the host adapter leaves it empty.
+    std::optional<std::uint64_t> source_revision = std::nullopt;
 
     [[nodiscard]] std::optional<StreamInstance> ready_stream( ) const {
         if (const auto* ready = std::get_if<UpstreamReady>(&outcome);
