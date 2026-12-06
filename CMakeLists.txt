@@ -1,6 +1,7 @@
 #[[
 build the c++20 in-memory core as a static library and install its public
-headers and cmake package for use by host applications.
+headers and cmake package for use by host applications. opt in to the
+private peer transport and admission regression tests independently.
 
 Author: Anupam Gupta <mapuna@gmail.com>
 Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -47,6 +48,12 @@ install(FILES cmake/patchbay-config.cmake
 )
 
 option(PATCHBAY_BUILD_TESTS "Build Patchbay regression tests" OFF)
+option(PATCHBAY_BUILD_TRANSPORT "Build the private gRPC peer control transport" OFF)
+if(PATCHBAY_BUILD_TRANSPORT)
+    include(cmake/patchbay-grpc.cmake)
+    add_subdirectory(src/transport)
+endif()
+
 if(PATCHBAY_BUILD_TESTS)
     enable_testing()
     add_executable(patchbay_admission_tests tests/admission.cpp)

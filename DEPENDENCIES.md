@@ -1,6 +1,6 @@
 # Build Dependencies
 
-Patchbay requires CMake 3.20 or newer and a C++20 compiler and standard library. The library currently requires zero third-party packages. [CMake downloads](https://cmake.org/download/)
+Patchbay requires CMake 3.20 or newer and a C++20 compiler and standard library. The default core build needs only the platform toolchain. [CMake downloads](https://cmake.org/download/)
 
 | Platform | Tools to Install | Verification |
 | --- | --- | --- |
@@ -8,26 +8,45 @@ Patchbay requires CMake 3.20 or newer and a C++20 compiler and standard library.
 | Windows 11 and Windows Server | MSVC Build Tools with the **Desktop development with C++** workload, including a Windows SDK. [Microsoft installation guide](https://learn.microsoft.com/en-us/cpp/build/vscpp-step-0-installation?view=msvc-170) | Windows build and runtime checks are pending. |
 | macOS | Xcode or the Command Line Tools for Xcode, using a version supported on your macOS release. Apple lists C++20 library support by Xcode version. [Command Line Tools](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/) · [Apple C++ support](https://developer.apple.com/xcode/cpp/) | macOS build and runtime checks are pending. |
 
-## Centralized vcpkg Toolchain
+## Core Library
 
-Set `VCPKG_ROOT` to the path of your centralized vcpkg checkout. Pass its `scripts/buildsystems/vcpkg.cmake` file to CMake when configuring Patchbay. [vcpkg CMake toolchain documentation](https://learn.microsoft.com/en-us/vcpkg/users/buildsystems/cmake-integration)
-
-### Linux and macOS
-
-Run from the repository root with `VCPKG_ROOT` set in your shell. If your checkout is at `$HOME/.local/vcpkg`, set it with `export VCPKG_ROOT="$HOME/.local/vcpkg"`.
+Run from the repository root with the system C++ toolchain. On Windows, use Developer PowerShell for Visual Studio.
 
 ```sh
-cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-cmake --build build
-cmake --install build --prefix "$PWD/build/install"
+cmake -S . -B build
+cmake --build build --config Release
+cmake --install build --config Release --prefix build/install
 ```
 
-### Windows
+## Transport Dependencies
 
-Run from the repository root in Developer PowerShell for Visual Studio. Set the checkout path with a command such as `$env:VCPKG_ROOT = 'C:\dev\vcpkg'`.
+The optional peer transport and standalone probes require gRPC C++ 1.84 or later, the Protobuf C++ library and `protoc`, and `grpc_cpp_plugin`. Install the code generators with their corresponding libraries. The Linux container tests also use the OpenSSL 3 command-line tool. Use a separate build directory for each dependency mode.
 
-```powershell
-cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-cmake --build build --config Release
-cmake --install build --config Release --prefix "$PWD/build/install"
+To build the transport with the main project, configure from the repository root with `-S .` and `-DPATCHBAY_BUILD_TRANSPORT=ON`. For a manifest build of the main project, also set `VCPKG_MANIFEST_DIR` to the absolute path to `tests/transport`.
+
+### OS Packages
+
+Install compatible development libraries and tools through the OS package manager or provide an SDK prefix. CMake searches the usual system locations. Set `CMAKE_PREFIX_PATH` if the packages are installed in a different prefix. Some distributions split the compilers and plugins into separate packages. If gRPC supplies pkg-config metadata, CMake can also use it to locate the library. Put the matching `protoc` and `grpc_cpp_plugin` on `PATH` when the package does not export those tools to CMake.
+
+```sh
+cmake -S tests/transport -B build/probe-native
+cmake --build build/probe-native --config Release
+```
+
+### Project vcpkg Manifest
+
+Set `VCPKG_ROOT` to the vcpkg checkout you want to use. CMake installs the versions selected by `tests/transport/vcpkg.json` under `build/probe-manifest/vcpkg_installed`. The first configure can compile dependencies missing from the binary cache. Use `$env:VCPKG_ROOT` in PowerShell. [vcpkg CMake toolchain documentation](https://learn.microsoft.com/en-us/vcpkg/users/buildsystems/cmake-integration)
+
+```sh
+cmake -S tests/transport -B build/probe-manifest -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_MANIFEST_MODE=ON
+cmake --build build/probe-manifest --config Release
+```
+
+### Centralized vcpkg
+
+Use classic mode to build with packages already installed in the selected vcpkg checkout. The transport uses `grpc[codegen]` and Protobuf. Install `openssl[tools]` there if you also want to use that checkout's OpenSSL executable for the container tests.
+
+```sh
+cmake -S tests/transport -B build/probe-classic -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_MANIFEST_MODE=OFF
+cmake --build build/probe-classic --config Release
 ```

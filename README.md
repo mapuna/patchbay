@@ -2,6 +2,14 @@
 
 Patchbay is an embeddable C++20 library for building distributed applications and moving existing single-process applications across multiple nodes. Its in-memory core coordinates placement and routes while the host supplies its own protocols and application logic. The work of reading sources can be placed independently of the work of serving clients, and a node can do both jobs.
 
+## Host Ingress and Cluster Identity
+
+The embedding application accepts publishers and clients, authenticates them, and opens upstream connections through its own adapters. Patchbay coordinates where to read a logical source and where to serve a client session. The application uses the selected destination to open, accept, redirect, or proxy the connection through its own protocol.
+
+`cluster_id` is an opaque identifier for inter-node messages and reservation tickets. Provision a unique value such as a UUID once per cluster, configure each member with that value, and keep it across node restarts. A display name, public hostname, and client ingress address belong to the embedding application or deployment.
+
+For example, staging and production can both have a `node-b`. If a staging reservation ticket reaches production, Patchbay rejects it because its cluster ID names staging, even if the other reservation fields match.
+
 ## In-Memory Core
 
 Use `patchbay::InMemoryCore` from `<patchbay/core.hpp>` to run the placement and admission protocol inside one process. The host owns source and sink lifecycles, supplies verified node identities, and authorizes each requested source and representation. A node's configured session limit applies to active sessions plus unexpired reservations. Source placement uses a separate count of assigned sources.
@@ -13,7 +21,7 @@ Use `patchbay::InMemoryCore` from `<patchbay/core.hpp>` to run the placement and
 5. To hand a source off, call `begin_retirement()` to withdraw the current route and dispatch retirement for that attempt. Record confirmed inactivity before placing the source on a replacement node. The replacement gets a new ownership generation and its upstream open gets a fresh attempt ID and stream instance ID. Existing client sockets stay on their serving nodes. New admissions and reconnects use the latest counts.
 6. To remove a source, call `remove_source()` to withdraw its route. If an attempt is outstanding, the record shows `removal_pending` and retains the attempt for the host to retire or inspect. A current observation of confirmed inactivity finishes removal. The host continues to own its catalog entry.
 
-The in-memory core accepts both coordination-mode configurations and keeps its state for the life of the core. Distributed authority, node-to-node transport, election, and live peer relays are later stages. Source placement is host-driven. An unresolved upstream outcome keeps the current attempt fenced until the adapter can establish inactivity.
+The in-memory core accepts both coordination-mode configurations and keeps its state for the life of the core. The peer admission transport can carry bookings between processes. Connecting it to a distributed authority, election, and live peer relays remains future work. Source placement is host-driven. An unresolved upstream outcome keeps the current attempt fenced until the adapter can establish inactivity.
 
 ## API Terminology
 
@@ -22,6 +30,7 @@ The in-memory core accepts both coordination-mode configurations and keeps its s
 | Term | Meaning |
 | --- | --- |
 | Host | The application that embeds Patchbay. The host defines source identities, authorizes client subscriptions, and handles its own connections, protocols, and stream transformations. Patchbay coordinates placement and resolves routes. |
+| Cluster identifier, `cluster_id` | The opaque value shared by the members of one cluster. Patchbay uses it to verify the scope of peer messages and reservation tickets. |
 | Node, `NodeId`, `NodeIncarnation` | A node is a running instance of the host. Its configured `NodeId` stays the same across restarts. Each process start gets a new `NodeIncarnation`, so the cluster can distinguish messages from the previous process. Give distinct nodes distinct `NodeId` values. |
 | Logical source, `SourceId` | The input a client subscribes to, such as the video from one camera or the output of one inference request. The host maps every reference to that input to the same `SourceId`, which survives reconnects. Independent inference requests can share an HTTP endpoint and still have different source IDs. |
 | Source owner, upstream connection | The source owner is the node assigned to read a source. The upstream connection is the session between that node and the origin that produces the stream, such as the owner's RTSP session with a camera. |
@@ -36,6 +45,12 @@ The in-memory core accepts both coordination-mode configurations and keeps its s
 | Booking proposal, `propose_session_booking()` | Selects an eligible node and its verified process incarnation, allocates a reservation ID for a new attempt, and asks the local authority to commit the booking. |
 | Destination admission, `SessionAdmission` | The destination checks that the booking names its node and process, then counts active connections and unexpired reservations under one lock. The coordination backend will submit a committed booking with a reservation ID. A retry uses the same ID and the same session and destination details. |
 | Booking inspection, `SessionAdmission::inspect()` | Looks up the original reservation key at the destination and reports its retained decision as of the destination's clock. An empty result means this process has no record of the booking. |
+| Peer control RPCs, `PeerControl` | The wire schema defines `Hello` to identify a process and `ReserveSession` and `InspectSession` to send or inspect a booking at its exact destination. If the inspection of Alice's reservation returns `NO_RECORD` while the original request may still be in flight, the authority keeps reconciling that reservation. |
+| Wire reservation key | Carries the session ID and generation, destination node and incarnation, and reservation ID. Generation zero is valid and must be sent explicitly. |
+| Peer trust, `PeerTrust` | The peer certificate must contain one DNS name that matches the name configured for its node ID. A peer control message must match the cluster, mode, and protocol version. A booking call must also come from the current process incarnation. |
+| Peer TLS credentials, `PeerTlsCredentials` | The application's certificate chain, private key, and trusted roots configure both ends of a peer connection. The listener requires a verified client certificate. The dialer verifies the server certificate and endpoint name. Both require TLS 1.3 or later. |
+| Peer control service, `PeerControlService` | Verifies the caller and the exact destination, then checks whether the caller may reserve or inspect that booking. An accepted reserve uses the same admission table that binds the host session. |
+| Peer control listener and client, `PeerControlListener` and `PeerControlClient` | The listener serves peer RPCs over mutual TLS. The client verifies the responder against the configured peer and checks the destination incarnation and full reservation key before passing a booking reply to the authority. A timeout or invalid reply leaves the committed booking available for recovery. |
 | Booking record, `SessionBookingRecord` | The authority's current reservation key, revision, and recorded destination result. The revision lets the authority detect an update based on an older view of the booking. |
 | Local booking authority, `LocalSessionBookingAuthority` | Keeps one current booking per session generation in memory and serializes proposals and destination replies. The caller supplies authorized proposals and verified peer identities. |
 | Booking recovery, `recover_session_booking()` | Reads the committed record, inspects the original destination, and submits the verified observation against the revision it read. The host supplies the authority and transport operations. |
@@ -135,6 +150,8 @@ The first iteration will balance assigned source counts and session load indepen
 
 The existing streaming core will use the library through its own adapters. Once the library is implemented and verified, a standalone chat node and client will demonstrate the installed public interface in both modes. The example will show how an application can place a user's outgoing messages and receiving subscriptions on different nodes.
 
+The transport build will run the documented integration scenarios in test containers managed by a single Docker Compose file. The standalone example will also run on two Linux machines connected over a VPN.
+
 ## Source Tree
 
 `include/patchbay/` holds the public headers. `src/` holds the implementation used inside the library.
@@ -175,7 +192,24 @@ The existing streaming core will use the library through its own adapters. Once 
 | [src/source_acquisition_dispatch.hpp](src/source_acquisition_dispatch.hpp) | `dispatch_acquire()` calls the adapter when the requested attempt matches the current authorization and belongs to the local process. It reports an unknown outcome if the adapter throws or returns an observation for a different attempt. |
 | [src/source_readiness.hpp](src/source_readiness.hpp) | `resolve_ready_stream()` returns a stream instance only when a ready observation matches the currently authorized attempt. |
 | [src/source_route.hpp](src/source_route.hpp) | `resolve_source_route()` tells a serving process whether a ready stream is local, remote, or unavailable. A route identifies the stream and the owning process. |
+| [cmake/patchbay-grpc.cmake](cmake/patchbay-grpc.cmake) | Discovers gRPC, Protobuf, and their code generators, and generates bindings under the build directory. |
+| [src/transport/CMakeLists.txt](src/transport/CMakeLists.txt) | Builds the private peer transport target and its generated bindings. |
+| [src/transport/peer_control.proto](src/transport/peer_control.proto) | Defines the inter-node messages for identifying a peer process, reserving a slot, and inspecting the original booking after a lost reply. |
+| [src/transport/peer_control_service.hpp](src/transport/peer_control_service.hpp) | Handles authenticated peer control calls and dispatches authorized bookings to the destination admission table. |
+| [src/transport/peer_control_transport.hpp](src/transport/peer_control_transport.hpp), [src/transport/peer_control_transport.cpp](src/transport/peer_control_transport.cpp) | Open a peer listener and implement the authenticated client operations used to discover a peer, dispatch the committed reservation, and inspect its outcome. |
+| [src/transport/peer_identity.hpp](src/transport/peer_identity.hpp) | Checks peer control identities against the TLS connection and configured membership, including the current incarnation for booking calls. |
+| [src/transport/peer_tls.hpp](src/transport/peer_tls.hpp) | Builds listener and dialer credentials with mutual certificate verification and a TLS 1.3 minimum. |
+| [src/transport/session_booking_wire.hpp](src/transport/session_booking_wire.hpp) | Converts complete reservation keys and known destination decisions between the admission table and the peer control messages. |
 | [tests/admission.cpp](tests/admission.cpp) | Exercises delayed source observations, removal during acquisition, cluster-scoped tickets, and concurrent cancel and bind through the public API. |
+| [tests/transport/CMakeLists.txt](tests/transport/CMakeLists.txt) | Builds the standalone TLS and peer admission probes. |
+| [tests/transport/admission_probe.cpp](tests/transport/admission_probe.cpp) | Uses the production listener, client, service, and destination admission table to exercise authenticated booking recovery across processes. |
+| [tests/transport/compose.yaml](tests/transport/compose.yaml) | Runs TLS and admission checks across separate containers using one Compose project. |
+| [tests/transport/generate_certificates.py](tests/transport/generate_certificates.py) | Creates disposable test CAs and separate client and server credentials for the TLS acceptance and rejection cases. |
+| [tests/transport/probe.cpp](tests/transport/probe.cpp) | Runs either end of the gRPC qualification probe. The listener verifies the client certificate, and the service checks its DNS identity. |
+| [tests/transport/probe.proto](tests/transport/probe.proto) | Defines the TLS qualification RPC. The server reads the client identity from the authenticated connection and returns the accepted DNS name. |
+| [tests/transport/run_compose.py](tests/transport/run_compose.py) | Builds the probes, issues test credentials, runs the Compose suite, and removes the project after each run. |
+| [tests/transport/test_tls_material.hpp](tests/transport/test_tls_material.hpp) | Reads the disposable PEM material used by both probe binaries. |
+| [tests/transport/vcpkg.json](tests/transport/vcpkg.json) | Declares the probe dependencies for a build that uses vcpkg manifest mode. |
 
 ## Build and Installation
 
@@ -189,3 +223,26 @@ target_link_libraries(my_app PRIVATE patchbay::patchbay)
 ```
 
 Set `PATCHBAY_BUILD_TESTS=ON` when configuring Patchbay to enable the admission regression suite. Build the project and use `ctest --test-dir build --output-on-failure` to run it from the source directory.
+
+### Peer Admission Transport
+
+Set `PATCHBAY_BUILD_TRANSPORT=ON` to compile the private `patchbay_peer_transport` target with the main build. The standalone probes build that same target. Both entry points support compatible OS packages, a project vcpkg manifest, or preinstalled packages in a centralized vcpkg checkout. [Transport build dependencies](DEPENDENCIES.md#transport-dependencies)
+
+```sh
+cmake -S tests/transport -B build/probe-native
+cmake --build build/probe-native --config Release
+```
+
+### Containerized Transport Tests
+
+Run the suite on Linux x64 with Python and Docker Compose. For either vcpkg mode, set `VCPKG_ROOT` to the vcpkg checkout. With no mode specified, the runner uses classic mode when `VCPKG_ROOT` is set and native packages otherwise.
+
+```sh
+python3 tests/transport/run_compose.py --dependencies native
+python3 tests/transport/run_compose.py --dependencies manifest
+python3 tests/transport/run_compose.py --dependencies classic
+```
+
+The admission test reserves Alice's slot on a peer and makes the reply arrive after the client's deadline. The origin inspects the same key, first sees `PENDING`, then sees `BOUND` after the destination binds Alice's connection. Replaying Alice's reserve reports `BOUND` again. The destination refuses Bob's booking because its only slot is occupied. The test fixture seeds the local authority with both bookings.
+
+Each run builds the probes and generates fresh credentials in a temporary directory, then removes the test containers and network before returning the result. The default test image is Ubuntu 24.04. Set `PATCHBAY_TEST_IMAGE` to a compatible image with the probes' and OpenSSL's runtime libraries when using a different SDK or dynamically linked system packages. Use `--openssl` to select a particular OpenSSL 3 executable.
