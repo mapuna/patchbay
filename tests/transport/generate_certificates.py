@@ -69,6 +69,14 @@ def generate(output: Path, binary: str) -> None:
             ("wrong_client", "root", "clientAuth", "DNS:node-c.patchbay.test"),
             ("uri_client", "root", "clientAuth", f"URI:https://{EXPECTED_CLIENT_DNS}"),
             ("foreign_client", "foreign", "clientAuth", f"DNS:{EXPECTED_CLIENT_DNS}"),
+            ("peer-alpha", "root", "serverAuth,clientAuth", "DNS:peer-alpha"),
+            ("peer-beta", "root", "serverAuth,clientAuth", "DNS:peer-beta"),
+            ("raft-alpha", "root", "serverAuth,clientAuth", "DNS:raft-alpha"),
+            ("raft-beta", "root", "serverAuth,clientAuth", "DNS:raft-beta"),
+            ("raft-gamma", "root", "serverAuth,clientAuth", "DNS:raft-gamma"),
+            ("raft-delta", "root", "serverAuth,clientAuth", "DNS:raft-delta"),
+            ("raft-ingress", "root", "serverAuth,clientAuth", "DNS:raft-ingress"),
+            ("raft-restart", "root", "serverAuth,clientAuth", "DNS:raft-restart"),
         )
         for serial, (name, issuer, usage, san) in enumerate(fixtures, start=1):
             extensions = directory / f"{name}.ext"

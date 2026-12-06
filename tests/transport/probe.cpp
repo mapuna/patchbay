@@ -215,6 +215,7 @@ int main(int argc, char *argv[]) {
     try {
         const std::span ARGS(argv, static_cast<std::size_t>(argc));
         if (ARGS.size( ) == ARG_COUNT) {
+            patchbay::transport::test::initialize_probe_tls( );
             const std::string_view OPERATION(ARGS[1]);
             if (OPERATION == "serve") {
                 serve(ARGS[2], ARGS[ROOT_ARG], ARGS[4],

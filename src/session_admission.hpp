@@ -85,7 +85,7 @@ public:
             return *RESULT;
         }
 
-        if (!measure_load(NOW).has_room(session_limit)) {
+        if (draining || !measure_load(NOW).has_room(session_limit)) {
             bookings.try_emplace(key.reservation_id.value, key);
             return SessionReservationRefusal::FULL;
         }
@@ -131,6 +131,15 @@ public:
                active_sessions.try_bind(*reservation, key, NOW);
     }
 
+    /* a retained bound outcome can outlive the physical connection. */
+    [[nodiscard]] bool is_active(const SessionReservationKey& key) {
+        const std::scoped_lock LOCK(mutex);
+        return active_sessions.contains(key.session_id,
+                                        key.session_generation) &&
+               lookup_booking(key, Clock::now( )) ==
+                   SessionBookingResult{SessionReservationState::BOUND};
+    }
+
     [[nodiscard]] bool try_cancel(const SessionReservationKey& key) {
         const std::scoped_lock LOCK(mutex);
         auto*                  reservation = find_reservation(key);
@@ -147,6 +156,12 @@ public:
     [[nodiscard]] SessionLoad load( ) {
         const std::scoped_lock LOCK(mutex);
         return measure_load(Clock::now( ));
+    }
+
+    /* close new admission while retaining the results of earlier bookings. */
+    void set_draining(bool value) {
+        const std::scoped_lock LOCK(mutex);
+        draining = value;
     }
 
 private:
@@ -208,6 +223,7 @@ private:
     Clock::duration reservation_lifetime;
     std::mutex      mutex;
     ActiveSessions  active_sessions;
+    bool            draining = false;
     // retain decisions for this incarnation so delayed retries can reconcile.
     std::map<std::string, Booking>                          bookings;
     std::vector<std::reference_wrapper<SessionReservation>> pending;

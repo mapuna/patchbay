@@ -28,9 +28,11 @@ inline constexpr std::uint32_t PEER_CONTROL_PROTOCOL_VERSION = 1;
 
 /* encode the local process identity used in peer requests and replies. */
 [[nodiscard]] inline v1::PeerIdentity encode_peer_identity(
-    const NodeRegistration& local) {
+    const NodeRegistration&               local,
+    const std::optional<NodeIncarnation>& replica = std::nullopt) {
+    const auto& incarnation = replica ? *replica : local.incarnation;
     if (local.cluster_id.empty( ) || local.node_id.value.empty( ) ||
-        local.incarnation.value.empty( ) ||
+        incarnation.value.empty( ) ||
         (local.mode != CoordinationMode::COORDINATOR &&
          local.mode != CoordinationMode::PEER)) {
         throw std::invalid_argument(
@@ -43,7 +45,7 @@ inline constexpr std::uint32_t PEER_CONTROL_PROTOCOL_VERSION = 1;
                           : v1::COORDINATION_MODE_PEER);
     identity.set_protocol_version(PEER_CONTROL_PROTOCOL_VERSION);
     identity.mutable_process( )->set_node_id(local.node_id.value);
-    identity.mutable_process( )->set_incarnation(local.incarnation.value);
+    identity.mutable_process( )->set_incarnation(incarnation.value);
     return identity;
 }
 

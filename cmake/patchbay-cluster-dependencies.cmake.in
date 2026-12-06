@@ -1,0 +1,29 @@
+#[[
+resolve the same link dependencies used to build the installed cluster
+archive. the consumer does not need the protobuf or grpc code generators.
+
+Author: Anupam Gupta <mapuna@gmail.com>
+Copyright: Anupam Gupta <mapuna@gmail.com>
+]]
+
+find_package(Protobuf CONFIG QUIET)
+if(NOT TARGET protobuf::libprotobuf)
+    find_dependency(Protobuf MODULE)
+endif()
+if("@patchbay_grpc_library@" STREQUAL "gRPC::grpc++")
+    find_dependency(gRPC 1.84 CONFIG)
+else()
+    find_dependency(PkgConfig)
+    if(NOT TARGET PkgConfig::patchbay_grpc)
+        pkg_check_modules(patchbay_grpc REQUIRED IMPORTED_TARGET "grpc++>=1.84")
+    endif()
+endif()
+find_dependency(NuRaft CONFIG)
+find_dependency(SQLite3)
+if(NOT TARGET @patchbay_sqlite_target@)
+    if(TARGET SQLite3::SQLite3)
+        add_library(@patchbay_sqlite_target@ ALIAS SQLite3::SQLite3)
+    else()
+        add_library(@patchbay_sqlite_target@ ALIAS SQLite::SQLite3)
+    endif()
+endif()

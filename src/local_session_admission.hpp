@@ -116,8 +116,9 @@ finish_local_booking(SessionBookingRecord&               record,
 
 /* the caller authorizes the connection and supplies a round of eligible nodes.
  */
+template <typename Authority>
 [[nodiscard]] inline LocalSessionAdmissionResult admit_local_session(
-    LocalSessionBookingAuthority& authority, const SessionId& session_id,
+    Authority& authority, const SessionId& session_id,
     SessionGeneration                        generation,
     std::span<const SessionBookingCandidate> candidates,
     const LocalSessionAdmissionOperations&   operations) {

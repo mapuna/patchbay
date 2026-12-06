@@ -44,7 +44,26 @@ enum class SessionBookingCommit : std::uint8_t {
 /* apply booking commands in memory. the caller authorizes proposals and peers.
  */
 class LocalSessionBookingAuthority {
+    using ConnectionKey = std::tuple<SessionId, SessionGeneration>;
+
 public:
+    struct Checkpoint {
+        std::map<ConnectionKey, SessionBookingRecord, std::less<>> bookings;
+        std::set<std::string> used_reservation_ids;
+    };
+
+    [[nodiscard]] Checkpoint checkpoint( ) const {
+        const std::scoped_lock LOCK(mutex);
+        return {.bookings             = bookings,
+                .used_reservation_ids = used_reservation_ids};
+    }
+
+    void restore(Checkpoint saved) {
+        const std::scoped_lock LOCK(mutex);
+        bookings             = std::move(saved.bookings);
+        used_reservation_ids = std::move(saved.used_reservation_ids);
+    }
+
     /* use an empty expected revision for the first booking of a generation. */
     [[nodiscard]] SessionBookingCommit commit_booking(
         const SessionReservationKey& proposed,
@@ -103,8 +122,6 @@ public:
     }
 
 private:
-    using ConnectionKey = std::tuple<SessionId, SessionGeneration>;
-
     [[nodiscard]] static bool may_replace(const SessionBookingRecord& current) {
         return current.result ==
                    SessionBookingResult{SessionReservationRefusal::FULL} ||

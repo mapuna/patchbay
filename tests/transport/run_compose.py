@@ -37,7 +37,11 @@ def run_compose(project: str, environment: dict[str, str]) -> int:
 
 
 def build_and_test(
-    workspace: Path, vcpkg: Path | None, manifest: bool, openssl_command: str | None
+    workspace: Path,
+    vcpkg: Path | None,
+    manifest: bool,
+    openssl_command: str | None,
+    nuraft: bool,
 ) -> int:
     build_dir = workspace / "build"
     credentials = workspace / "credentials"
@@ -50,6 +54,14 @@ def build_and_test(
         build_dir,
         "-DCMAKE_BUILD_TYPE=Release",
     ]
+    targets = [
+        "patchbay_transport_probe",
+        "patchbay_admission_transport_probe",
+        "patchbay_peer_node_probe",
+    ]
+    if nuraft:
+        configure.append("-DPATCHBAY_BUILD_NURAFT_PROBE=ON")
+        targets.append("patchbay_peer_raft_probe")
     if vcpkg is not None:
         toolchain = vcpkg / "scripts/buildsystems/vcpkg.cmake"
         if not toolchain.is_file():
@@ -72,8 +84,7 @@ def build_and_test(
             "--build",
             build_dir,
             "--target",
-            "patchbay_transport_probe",
-            "patchbay_admission_transport_probe",
+            *targets,
             "--parallel",
         ],
         env=configure_env,
@@ -106,10 +117,17 @@ def build_and_test(
         "PATCHBAY_ADMISSION_TRANSPORT_PROBE": str(
             build_dir / "patchbay_admission_transport_probe"
         ),
+        "PATCHBAY_PEER_NODE_PROBE": str(build_dir / "patchbay_peer_node_probe"),
         "PATCHBAY_OPENSSL": str(openssl),
         "PATCHBAY_TEST_CERTS": str(credentials),
         "PATCHBAY_TEST_USER": f"{os.getuid()}:{os.getgid()}",
+        "COMPOSE_PROFILES": "raft" if nuraft else "",
+        "PATCHBAY_RUN_RAFT": "yes" if nuraft else "no",
     }
+    if nuraft:
+        environment["PATCHBAY_PEER_RAFT_PROBE"] = str(
+            build_dir / "patchbay_peer_raft_probe"
+        )
     return run_compose(workspace.name, environment)
 
 
@@ -125,17 +143,28 @@ def main() -> int:
     parser.add_argument(
         "--openssl", help="OpenSSL 3 executable for the container tests"
     )
+    parser.add_argument(
+        "--nuraft", action="store_true", help="run the durable peer voter tests"
+    )
     args = parser.parse_args()
     vcpkg = None
     if args.dependencies != "native":
         if not vcpkg_root:
             parser.error("set VCPKG_ROOT to use vcpkg")
         vcpkg = Path(vcpkg_root).resolve()
+    if args.nuraft and args.dependencies == "manifest":
+        parser.error(
+            "--nuraft requires NuRaft and SQLite in a preinstalled SDK or vcpkg"
+        )
 
     try:
         with tempfile.TemporaryDirectory(prefix="patchbay-transport-") as temporary:
             return build_and_test(
-                Path(temporary), vcpkg, args.dependencies == "manifest", args.openssl
+                Path(temporary),
+                vcpkg,
+                args.dependencies == "manifest",
+                args.openssl,
+                args.nuraft,
             )
     except KeyboardInterrupt:
         return 130

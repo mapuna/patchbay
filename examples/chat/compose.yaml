@@ -1,0 +1,60 @@
+# run one publisher origin and distinct chat workers. keep application
+# sockets and patchbay authority traffic on different networks so the
+# recovery exercise can remove one path while observing the other.
+#
+# Author: Anupam Gupta <mapuna@gmail.com>
+# Copyright: Anupam Gupta <mapuna@gmail.com>
+
+x-process: &process
+  image: "${CHAT_IMAGE:-ubuntu:24.04}"
+  user: "${CHAT_UID:?set the test user}"
+  init: true
+  read_only: true
+  volumes:
+    - "${CHAT_BIN:?set the built binary directory}:/demo:ro"
+    - "${CHAT_CERTS:?set the test credentials directory}:/certs:ro"
+
+x-worker: &worker
+  <<: *process
+  tmpfs: ["/state:mode=1777"]
+  ports: ["127.0.0.1::9110"]
+
+services:
+  origin:
+    <<: *process
+    command: [/demo/chat-origin, "0.0.0.0:9100"]
+    ports: ["127.0.0.1::9100"]
+    networks: [application]
+  alpha:
+    <<: *worker
+    command: [/demo/chat-node, "${CHAT_MODE:-peer}", alpha, initial, /state, /certs, "origin:9100",
+              "alpha,alpha:9110,alpha-raft:9120", "beta,beta:9110,beta-raft:9120", "gamma,gamma:9110,gamma-raft:9120"]
+    networks:
+      application: {}
+      authority: {aliases: [alpha-raft]}
+  beta:
+    <<: *worker
+    command: [/demo/chat-node, "${CHAT_MODE:-peer}", beta, initial, /state, /certs, "origin:9100",
+              "alpha,alpha:9110,alpha-raft:9120", "beta,beta:9110,beta-raft:9120", "gamma,gamma:9110,gamma-raft:9120"]
+    networks:
+      application: {}
+      authority: {aliases: [beta-raft]}
+  gamma:
+    <<: *worker
+    command: [/demo/chat-node, "${CHAT_MODE:-peer}", gamma, initial, /state, /certs, "origin:9100",
+              "alpha,alpha:9110,alpha-raft:9120", "beta,beta:9110,beta-raft:9120", "gamma,gamma:9110,gamma-raft:9120"]
+    networks:
+      application: {}
+      authority: {aliases: [gamma-raft]}
+  solo:
+    <<: *worker
+    profiles: [solo]
+    command: [/demo/chat-node, coordinator, solo, initial, /state, /certs, "origin:9100", "solo,solo:9110,solo-raft:9120"]
+    networks:
+      application: {}
+      authority: {aliases: [solo-raft]}
+
+networks:
+  application: {}
+  authority:
+    internal: true

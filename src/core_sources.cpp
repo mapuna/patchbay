@@ -237,24 +237,34 @@ CoreUpdate InMemoryCore::place_source(const SourceId&         id,
     if (!SELECTED.has_value( )) {
         return core_update(CoreStatus::UNAVAILABLE, snapshot.revision);
     }
+    const auto& registration = state->members.at(*SELECTED).registration;
+    return state->assign_source(id, source, *SELECTED,
+                                registration.incarnation);
+}
+
+CoreUpdate InMemoryCore::State::assign_source(
+    const SourceId& id, Source& source, const NodeId& owner,
+    const NodeIncarnation& incarnation) {
+    auto& snapshot = source.snapshot;
     if (snapshot.assignment.has_value( ) &&
-        snapshot.assignment->owner_id == *SELECTED && !snapshot.retiring) {
+        snapshot.assignment->owner_id == owner &&
+        snapshot.assignment->owner_incarnation == incarnation &&
+        !snapshot.retiring) {
         return core_update(CoreStatus::UNCHANGED, snapshot.revision);
     }
     if (has_outstanding_attempt(snapshot)) {
         return core_update(CoreStatus::BUSY, snapshot.revision);
     }
-    if (state->source_revision_exhausted( ) ||
+    if (source_revision_exhausted( ) ||
         source.last_generation.value == State::MAX_REVISION) {
         return core_update(CoreStatus::REVISION_EXHAUSTED, snapshot.revision);
     }
 
     SourceAssignment next{
-        .source_id = id,
-        .owner_id  = *SELECTED,
-        .owner_incarnation =
-            state->members.at(*SELECTED).registration.incarnation,
-        .generation = {.value = source.last_generation.value + 1},
+        .source_id         = id,
+        .owner_id          = owner,
+        .owner_incarnation = incarnation,
+        .generation        = {.value = source.last_generation.value + 1},
     };
     source.last_generation = next.generation;
     snapshot.assignment    = std::move(next);
@@ -262,8 +272,7 @@ CoreUpdate InMemoryCore::place_source(const SourceId&         id,
     snapshot.observation.reset( );
     snapshot.retiring = false;
     source.attempt_stream.reset( );
-    return core_update(CoreStatus::APPLIED,
-                       state->advance_source_revision(source));
+    return core_update(CoreStatus::APPLIED, advance_source_revision(source));
 }
 
 AttemptAuthorization InMemoryCore::authorize_attempt(

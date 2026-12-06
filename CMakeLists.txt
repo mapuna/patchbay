@@ -8,26 +8,19 @@ Copyright: Anupam Gupta <mapuna@gmail.com>
 ]]
 
 cmake_minimum_required(VERSION 3.20)
-project(patchbay LANGUAGES CXX)
+project(patchbay VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(GNUInstallDirs)
-find_package(Threads REQUIRED)
-
-add_library(patchbay STATIC
-    src/core.cpp
-    src/core_client_admission.cpp
-    src/core_sources.cpp
-)
+include(CMakePackageConfigHelpers)
+include(cmake/patchbay-core.cmake)
+patchbay_add_core(patchbay)
 add_library(patchbay::patchbay ALIAS patchbay)
 
-target_compile_features(patchbay PUBLIC cxx_std_20)
-target_link_libraries(patchbay PRIVATE Threads::Threads)
 target_include_directories(patchbay PUBLIC
-    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
@@ -43,13 +36,19 @@ install(EXPORT patchbay_targets
     NAMESPACE patchbay::
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/patchbay"
 )
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/patchbay-config-version.cmake"
+    COMPATIBILITY ExactVersion
+)
 install(FILES cmake/patchbay-config.cmake
+    "${CMAKE_CURRENT_BINARY_DIR}/patchbay-config-version.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/patchbay"
 )
 
 option(PATCHBAY_BUILD_TESTS "Build Patchbay regression tests" OFF)
 option(PATCHBAY_BUILD_TRANSPORT "Build the private gRPC peer control transport" OFF)
-if(PATCHBAY_BUILD_TRANSPORT)
+option(PATCHBAY_BUILD_PEER_RAFT "Build the optional peer session authority" OFF)
+if(PATCHBAY_BUILD_TRANSPORT OR PATCHBAY_BUILD_PEER_RAFT)
     include(cmake/patchbay-grpc.cmake)
     add_subdirectory(src/transport)
 endif()

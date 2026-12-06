@@ -10,3 +10,17 @@ include(CMakeFindDependencyMacro)
 find_dependency(Threads)
 
 include("${CMAKE_CURRENT_LIST_DIR}/patchbay-targets.cmake")
+
+foreach(component IN LISTS patchbay_FIND_COMPONENTS)
+    set(patchbay_${component}_FOUND FALSE)
+    if(component STREQUAL "cluster" AND
+       EXISTS "${CMAKE_CURRENT_LIST_DIR}/patchbay-cluster-targets.cmake")
+        include("${CMAKE_CURRENT_LIST_DIR}/patchbay-cluster-dependencies.cmake")
+        include("${CMAKE_CURRENT_LIST_DIR}/patchbay-cluster-targets.cmake")
+        set(patchbay_cluster_FOUND TRUE)
+    endif()
+    if(patchbay_FIND_REQUIRED_${component} AND NOT patchbay_${component}_FOUND)
+        set(patchbay_FOUND FALSE)
+        set(patchbay_NOT_FOUND_MESSAGE "Patchbay component '${component}' was not installed")
+    endif()
+endforeach()

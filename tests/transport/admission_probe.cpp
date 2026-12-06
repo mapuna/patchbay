@@ -304,6 +304,7 @@ int main(int argc, char* argv[]) {
         require(ARGS.size( ) == COMMAND_ARG_COUNT,
                 "usage: admission_probe serve|check|run|reject endpoint "
                 "roots.pem identity");
+        test::initialize_probe_tls( );
         const std::string_view COMMAND(ARGS[1]);
         const auto MATERIAL = test::read_tls_material(ARGS[ROOTS_ARG], ARGS[4]);
         if (COMMAND == "serve") {

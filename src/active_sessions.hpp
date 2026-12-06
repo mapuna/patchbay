@@ -74,6 +74,11 @@ public:
 
     [[nodiscard]] std::size_t size( ) const { return connections.size( ); }
 
+    [[nodiscard]] bool contains(const SessionId&  session_id,
+                                SessionGeneration generation) const {
+        return connections.contains(std::tie(session_id, generation));
+    }
+
 private:
     using ConnectionKey = std::tuple<SessionId, SessionGeneration>;
 

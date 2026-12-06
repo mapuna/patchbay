@@ -21,7 +21,7 @@ Use `patchbay::InMemoryCore` from `<patchbay/core.hpp>` to run the placement and
 5. To hand a source off, call `begin_retirement()` to withdraw the current route and dispatch retirement for that attempt. Record confirmed inactivity before placing the source on a replacement node. The replacement gets a new ownership generation and its upstream open gets a fresh attempt ID and stream instance ID. Existing client sockets stay on their serving nodes. New admissions and reconnects use the latest counts.
 6. To remove a source, call `remove_source()` to withdraw its route. If an attempt is outstanding, the record shows `removal_pending` and retains the attempt for the host to retire or inspect. A current observation of confirmed inactivity finishes removal. The host continues to own its catalog entry.
 
-The in-memory core accepts both coordination-mode configurations and keeps its state for the life of the core. The peer admission transport can carry bookings between processes. Connecting it to a distributed authority, election, and live peer relays remains future work. Source placement is host-driven. An unresolved upstream outcome keeps the current attempt fenced until the adapter can establish inactivity.
+The in-memory core accepts both coordination-mode configurations and keeps its state for the life of the core. The optional peer runtime handles distributed session admission and live peer relays. The in-memory core still supplies the source placement and acquisition model. An unresolved upstream outcome keeps the current attempt fenced until the adapter can establish inactivity.
 
 ## API Terminology
 
@@ -43,9 +43,15 @@ The in-memory core accepts both coordination-mode configurations and keeps its s
 | Session load | The number of active connections plus the slots still reserved for incoming connections. The serving node uses this count to work out whether it can accept another client. |
 | Session destination | The node proposed for an incoming client. Patchbay chooses among nodes that are eligible and have room according to their reported counts. The destination checks its current count when it reserves the slot. |
 | Booking proposal, `propose_session_booking()` | Selects an eligible node and its verified process incarnation, allocates a reservation ID for a new attempt, and asks the local authority to commit the booking. |
-| Destination admission, `SessionAdmission` | The destination checks that the booking names its node and process, then counts active connections and unexpired reservations under one lock. The coordination backend will submit a committed booking with a reservation ID. A retry uses the same ID and the same session and destination details. |
+| Destination admission, `SessionAdmission` | The destination checks that the booking names its node and process, then counts active connections and unexpired reservations under one lock. The authority submits a committed booking with a reservation ID. A retry uses the same ID and the same session and destination details. |
+| Cluster runtime, `ClusterCore` | The host's networked entry point for worker membership, source state, session admission, and peer relays. Coordinator mode uses one authority group. Peer mode uses fixed home shards. |
+| Source directory cursor | A set of positions, one per authority shard. A consumer uses it to recover changed sources and removals after an earlier read. |
+| Authority snapshot | A durable copy of committed placement state and retry history through a particular Raft index. A voter can install it before continuing with newer log entries. |
 | Booking inspection, `SessionAdmission::inspect()` | Looks up the original reservation key at the destination and reports its retained decision as of the destination's clock. An empty result means this process has no record of the booking. |
-| Peer control RPCs, `PeerControl` | The wire schema defines `Hello` to identify a process and `ReserveSession` and `InspectSession` to send or inspect a booking at its exact destination. If the inspection of Alice's reservation returns `NO_RECORD` while the original request may still be in flight, the authority keeps reconciling that reservation. |
+| Peer control RPCs, `PeerControl` | `Hello` identifies a process. Other calls report load, reserve, inspect or cancel a slot, open a relay, or carry a command or replication message for a session shard. `NO_RECORD` after a lost reserve reply leaves Alice's original booking unresolved. |
+| Worker membership, `PeerMembership` | Combines configured endpoints with revisioned process records. An active worker can take new work. A draining worker keeps earlier bookings. A retired process cannot return under an old incarnation. |
+| Voter membership | The fixed voter list identifies the Raft replicas for each shard. The current voter incarnation is tracked independently of the worker state, so a node can stop taking sessions and keep voting. |
+| Home shard, `PeerShardMap` | A fixed voter group responsible for one key. The map hashes source IDs, session IDs, and admission request IDs in distinct namespaces. The session shard records the booking and the request shard remembers the arguments and issued ticket. |
 | Wire reservation key | Carries the session ID and generation, destination node and incarnation, and reservation ID. Generation zero is valid and must be sent explicitly. |
 | Peer trust, `PeerTrust` | The peer certificate must contain one DNS name that matches the name configured for its node ID. A peer control message must match the cluster, mode, and protocol version. A booking call must also come from the current process incarnation. |
 | Peer TLS credentials, `PeerTlsCredentials` | The application's certificate chain, private key, and trusted roots configure both ends of a peer connection. The listener requires a verified client certificate. The dialer verifies the server certificate and endpoint name. Both require TLS 1.3 or later. |
@@ -63,6 +69,7 @@ The in-memory core accepts both coordination-mode configurations and keeps its s
 | Peer relay | Forwarding the current stream from its owner to the node serving the client. The names `PeerFeedKey` and `PeerFeedInterest` use *feed* for the stream carried over that relay. |
 | Relay key, `PeerFeedKey` | Identifies the exact stream instance, representation, and receiving process so Patchbay can tell which subscribers can share the relay. A camera reconnect or a restart of the receiving process changes the key. |
 | Relay demand, `PeerFeedInterest` | Whether the serving process still needs the relay. Each complete subscriber list has a revision number. A higher number means a newer list for that relay. |
+| Relay reader and pool, `PeerRelayReader` and `PeerRelayPool` | The owner reads chunks from its existing stream. The receiving pool starts one remote read per relay key and gives each local subscriber a bounded queue. |
 | Peer identity and relay access | The source owner checks which node and process asked for the relay, then checks whether that process has permission to receive the requested representation of the current stream. A node allowed to receive blurred video needs separate permission for unblurred video. |
 | Relay state and action | The state describes what the transport knows about the relay, such as whether it is open or still opening. The action tells the transport what to do next. The transport is the code that moves the stream between nodes. |
 | Source route | Where a serving node gets the current stream. A local route means this process owns the stream. A remote route means the serving node gets the stream from another node. An unavailable route means there is currently no stream this process can use. |
@@ -146,11 +153,11 @@ Keeping one active upstream session per logical source is a best-effort goal. Du
 
 ## Coordination and Placement
 
-The first iteration will balance assigned source counts and session load independently. In `coordinator` mode, one logical coordinator will order placement changes. In `peer` mode, peers will propose placements and each source or session record will have a replicated authority in its assigned shard. Both modes will require TLS 1.3 or later on every connection between nodes, including consensus and stream relays. A later policy will account for bandwidth and compute, including the traffic added or removed when a move changes which nodes receive a relay.
+The first iteration balances assigned source counts and session load independently. In `coordinator` mode, one logical coordinator orders placement changes. In `peer` mode, peers propose placements and each source or session record has a replicated authority in its assigned shard. Both modes require TLS 1.3 or later on every connection between nodes, including consensus and stream relays. A later policy will account for bandwidth and compute, including the traffic added or removed when a move changes which nodes receive a relay.
 
-The existing streaming core will use the library through its own adapters. Once the library is implemented and verified, a standalone chat node and client will demonstrate the installed public interface in both modes. The example will show how an application can place a user's outgoing messages and receiving subscriptions on different nodes.
+The existing streaming core will use the library through its own adapters. The standalone text chat example embeds the installed public interface in both modes. Each user's outgoing messages and receiving subscriptions can be placed on different workers. [Text chat example](examples/chat/README.md)
 
-The transport build will run the documented integration scenarios in test containers managed by a single Docker Compose file. The standalone example will also run on two Linux machines connected over a VPN.
+The transport probes and chat example each have a Docker Compose suite. The chat example also includes a two-host VPN setup.
 
 ## Source Tree
 
@@ -176,6 +183,7 @@ The transport build will run the documented integration scenarios in test contai
 | [src/local_session_admission.hpp](src/local_session_admission.hpp) | `admit_local_session()` proposes and delivers bookings, advances past definitive refusals, and returns a route or the key to reconcile. |
 | [src/peer_feed_interest.hpp](src/peer_feed_interest.hpp) | `PeerFeedInterest` uses numbered subscriber lists to report when the serving process starts or stops needing a relay. |
 | [src/peer_feed_key.hpp](src/peer_feed_key.hpp) | `make_peer_feed_key()` identifies a reusable relay for an authorized subscription and its remote route. |
+| [src/peer_shard_map.hpp](src/peer_shard_map.hpp) | Maps source, session, and admission request IDs to fixed voter groups. |
 | [src/peer_relay_access.hpp](src/peer_relay_access.hpp) | `may_open_peer_relay()` checks that a relay request matches the verified peer, current stream, and authorized representation. |
 | [src/peer_relay_action.hpp](src/peer_relay_action.hpp) | `choose_peer_relay_action()` uses subscriber demand and the observed relay state to decide whether to open, close, inspect, or leave the relay alone. |
 | [src/session_admission.hpp](src/session_admission.hpp) | `SessionAdmission` books slots against current load, inspects retained decisions by reservation key, and serializes binds, cancellations, and disconnects with the capacity check. |
@@ -189,27 +197,44 @@ The transport build will run the documented integration scenarios in test contai
 | [src/session_load.hpp](src/session_load.hpp) | `measure_session_load()` counts active connections and pending reservations at a destination. `SessionLoad` checks whether another slot fits under the node's limit. |
 | [src/session_placement.hpp](src/session_placement.hpp) | `choose_session_destination()` skips full nodes and uses the count policy to propose a destination for a client. |
 | [src/session_reservation.hpp](src/session_reservation.hpp) | `SessionReservation` tracks a slot at the destination and accepts a matching bind or cancellation while it is pending and unexpired. |
+| [src/session_ticket.hpp](src/session_ticket.hpp) | Converts between the host ticket and the reservation key shared by both admission implementations. |
 | [src/source_acquisition_dispatch.hpp](src/source_acquisition_dispatch.hpp) | `dispatch_acquire()` calls the adapter when the requested attempt matches the current authorization and belongs to the local process. It reports an unknown outcome if the adapter throws or returns an observation for a different attempt. |
 | [src/source_readiness.hpp](src/source_readiness.hpp) | `resolve_ready_stream()` returns a stream instance only when a ready observation matches the currently authorized attempt. |
 | [src/source_route.hpp](src/source_route.hpp) | `resolve_source_route()` tells a serving process whether a ready stream is local, remote, or unavailable. A route identifies the stream and the owning process. |
 | [cmake/patchbay-grpc.cmake](cmake/patchbay-grpc.cmake) | Discovers gRPC, Protobuf, and their code generators, and generates bindings under the build directory. |
-| [src/transport/CMakeLists.txt](src/transport/CMakeLists.txt) | Builds the private peer transport target and its generated bindings. |
-| [src/transport/peer_control.proto](src/transport/peer_control.proto) | Defines the inter-node messages for identifying a peer process, reserving a slot, and inspecting the original booking after a lost reply. |
-| [src/transport/peer_control_service.hpp](src/transport/peer_control_service.hpp) | Handles authenticated peer control calls and dispatches authorized bookings to the destination admission table. |
-| [src/transport/peer_control_transport.hpp](src/transport/peer_control_transport.hpp), [src/transport/peer_control_transport.cpp](src/transport/peer_control_transport.cpp) | Open a peer listener and implement the authenticated client operations used to discover a peer, dispatch the committed reservation, and inspect its outcome. |
+| [include/patchbay/cluster.hpp](include/patchbay/cluster.hpp), [src/transport/cluster.cpp](src/transport/cluster.cpp) | Give a host the same source, session, and relay operations in coordinator and peer mode. The runtime applies worker membership, checks bound subscriptions, and passes current attempts to the host adapter. |
+| [src/source_authority_state.hpp](src/source_authority_state.hpp), [src/transport/peer_source_commands.hpp](src/transport/peer_source_commands.hpp), [src/transport/source_authority_wire.hpp](src/transport/source_authority_wire.hpp) | Apply source changes on their home shard, retain exact retry results, and serve paged directory changes, including removed sources. |
+| [src/transport/cluster_source_placement.hpp](src/transport/cluster_source_placement.hpp) | Proposes a bounded batch of source moves using eligibility, owner incarnations, and prospective assignment counts. |
+| [src/transport/CMakeLists.txt](src/transport/CMakeLists.txt), [cmake/patchbay-core.cmake](cmake/patchbay-core.cmake), [cmake/patchbay-cluster-dependencies.cmake.in](cmake/patchbay-cluster-dependencies.cmake.in) | Build one core implementation for the library and probes and export the optional cluster archive with its dependencies. |
+| [src/transport/peer_control.proto](src/transport/peer_control.proto) | Defines discovery, load, booking, relay, Raft, worker directory, source, and checkpoint messages. |
+| [src/transport/peer_control_node.hpp](src/transport/peer_control_node.hpp), [src/transport/peer_control_node.cpp](src/transport/peer_control_node.cpp) | Own the control listener, dialers, worker and voter rosters, and shared local admission table. |
+| [src/transport/peer_control_service.hpp](src/transport/peer_control_service.hpp), [src/transport/peer_control_service.cpp](src/transport/peer_control_service.cpp) | Check exact processes and dispatch peer operations to the local admission table, relay reader, or shard. |
+| [src/transport/peer_control_transport.hpp](src/transport/peer_control_transport.hpp), [src/transport/peer_control_transport.cpp](src/transport/peer_control_transport.cpp) | Open a peer listener and send control, relay, and Raft calls. Match replies to the expected process and operation. |
+| [src/transport/peer_membership.hpp](src/transport/peer_membership.hpp) | Applies worker or voter incarnation records and preserves retired incarnations. |
+| [src/transport/worker_directory.hpp](src/transport/worker_directory.hpp) | Commits joins, drains, and departures in order, including retirement after confirmed process exit. Peers apply the records from their last observed cursor. |
+| [src/transport/peer_relay_io.hpp](src/transport/peer_relay_io.hpp), [src/transport/peer_relay_wire.hpp](src/transport/peer_relay_wire.hpp) | Define the host reader and encode the relay's exact stream and process identities. |
+| [src/transport/peer_relay_pool.hpp](src/transport/peer_relay_pool.hpp), [src/transport/peer_relay_pool.cpp](src/transport/peer_relay_pool.cpp) | Share a receiving relay and bound the queue for each local subscriber. |
+| [src/transport/peer_booking_commands.hpp](src/transport/peer_booking_commands.hpp), [src/transport/nuraft_booking_machine.hpp](src/transport/nuraft_booking_machine.hpp) | Apply committed commands deterministically and serialize the applied authority state for Raft snapshots. Authority reads pass through the Raft log and require a quorum. |
+| [src/transport/peer_raft_node.hpp](src/transport/peer_raft_node.hpp), [src/transport/peer_raft_node.cpp](src/transport/peer_raft_node.cpp) | Run local replicas, route each key to its home shard, and apply voter maintenance on the quorum-confirmed shard leader. |
+| [src/transport/raft_entry_wire.hpp](src/transport/raft_entry_wire.hpp), [src/transport/raft_sqlite_storage.hpp](src/transport/raft_sqlite_storage.hpp), [src/transport/raft_sqlite_storage.cpp](src/transport/raft_sqlite_storage.cpp) | Preserve entry type, term, and payload across transmission. Store the vote, configuration, checkpoint, and log in SQLite. |
+| [src/transport/peer_session_admission.hpp](src/transport/peer_session_admission.hpp), [src/transport/peer_session_admission.cpp](src/transport/peer_session_admission.cpp) | Implement `ClientSessionAdmission` using the replicated booking and local binding table. |
 | [src/transport/peer_identity.hpp](src/transport/peer_identity.hpp) | Checks peer control identities against the TLS connection and configured membership, including the current incarnation for booking calls. |
 | [src/transport/peer_tls.hpp](src/transport/peer_tls.hpp) | Builds listener and dialer credentials with mutual certificate verification and a TLS 1.3 minimum. |
 | [src/transport/session_booking_wire.hpp](src/transport/session_booking_wire.hpp) | Converts complete reservation keys and known destination decisions between the admission table and the peer control messages. |
 | [tests/admission.cpp](tests/admission.cpp) | Exercises delayed source observations, removal during acquisition, cluster-scoped tickets, and concurrent cancel and bind through the public API. |
 | [tests/transport/CMakeLists.txt](tests/transport/CMakeLists.txt) | Builds the standalone TLS and peer admission probes. |
 | [tests/transport/admission_probe.cpp](tests/transport/admission_probe.cpp) | Uses the production listener, client, service, and destination admission table to exercise authenticated booking recovery across processes. |
+| [tests/transport/peer_node_probe.cpp](tests/transport/peer_node_probe.cpp) | Exercises discovery, accepted membership, load, cancellation, shared payload delivery and a stale destination across two workers. |
+| [tests/transport/nuraft_probe.cpp](tests/transport/nuraft_probe.cpp) | Tests election, shard isolation, snapshot installation on a lagging voter, and SQLite restart using in-process links. |
+| [tests/transport/peer_raft_probe.cpp](tests/transport/peer_raft_probe.cpp) | Exercises booking recovery, public worker membership, a source grant, and a camera relay across separate containers in both startup modes. |
 | [tests/transport/compose.yaml](tests/transport/compose.yaml) | Runs TLS and admission checks across separate containers using one Compose project. |
 | [tests/transport/generate_certificates.py](tests/transport/generate_certificates.py) | Creates disposable test CAs and separate client and server credentials for the TLS acceptance and rejection cases. |
 | [tests/transport/probe.cpp](tests/transport/probe.cpp) | Runs either end of the gRPC qualification probe. The listener verifies the client certificate, and the service checks its DNS identity. |
 | [tests/transport/probe.proto](tests/transport/probe.proto) | Defines the TLS qualification RPC. The server reads the client identity from the authenticated connection and returns the accepted DNS name. |
 | [tests/transport/run_compose.py](tests/transport/run_compose.py) | Builds the probes, issues test credentials, runs the Compose suite, and removes the project after each run. |
-| [tests/transport/test_tls_material.hpp](tests/transport/test_tls_material.hpp) | Reads the disposable PEM material used by both probe binaries. |
+| [tests/transport/test_tls_material.hpp](tests/transport/test_tls_material.hpp) | Initializes OpenSSL when linked through gRPC and reads the disposable PEM files used by the probes. |
 | [tests/transport/vcpkg.json](tests/transport/vcpkg.json) | Declares the probe dependencies for a build that uses vcpkg manifest mode. |
+| [examples/chat](examples/chat/README.md) | Builds the standalone text chat against the installed cluster package and exercises placement, subscription delivery, and recovery in both modes. |
 
 ## Build and Installation
 
@@ -224,7 +249,7 @@ target_link_libraries(my_app PRIVATE patchbay::patchbay)
 
 Set `PATCHBAY_BUILD_TESTS=ON` when configuring Patchbay to enable the admission regression suite. Build the project and use `ctest --test-dir build --output-on-failure` to run it from the source directory.
 
-### Peer Admission Transport
+### Networked Runtime
 
 Set `PATCHBAY_BUILD_TRANSPORT=ON` to compile the private `patchbay_peer_transport` target with the main build. The standalone probes build that same target. Both entry points support compatible OS packages, a project vcpkg manifest, or preinstalled packages in a centralized vcpkg checkout. [Transport build dependencies](DEPENDENCIES.md#transport-dependencies)
 
@@ -232,6 +257,35 @@ Set `PATCHBAY_BUILD_TRANSPORT=ON` to compile the private `patchbay_peer_transpor
 cmake -S tests/transport -B build/probe-native
 cmake --build build/probe-native --config Release
 ```
+
+Set `PATCHBAY_BUILD_PEER_RAFT=ON` to build and install the networked library. Hosts can use it through `<patchbay/cluster.hpp>` and select either startup mode through `ClusterOptions::local.mode`. The default build provides `patchbay::patchbay` and the in-memory API.
+
+Patchbay 0.1.0 targets Linux. Windows and macOS are deferred to a later release.
+
+```cmake
+find_package(patchbay 0.1.0 EXACT CONFIG REQUIRED COMPONENTS cluster)
+target_link_libraries(my_app PRIVATE patchbay::cluster)
+```
+
+Give every process the same cluster ID, endpoints and TLS names, ordered shard map, and replica IDs and incarnations. In coordinator mode use one shard. In peer mode each source and session has a fixed home shard. A worker can also host a voter. Provision each voter's persistent directory with `ClusterStorage::CREATE` once and use `ClusterStorage::REOPEN` when opening the same replica data again. Keep the endpoint's voter incarnation with the durable replica and give each worker process a fresh `NodeRegistration::incarnation`. A host without a replica needs no replica directory. Call `join_node()` when the worker starts and retry until quorum accepts it. `drain_node()` closes new local admissions. `leave_node()` waits for the host to move or remove sources and finish all local sessions and reservations.
+
+If A accepts Carol, the session authority records a reservation for B. B checks its own active and pending counts and replies before A gets a ticket. The host redirects or proxies Carol to B, where a binding consumes the same reservation that B counted. Retry the original admission request to recover the reservation or its recorded bind.
+
+For a camera, register its nonsecret catalog reference, choose an eligible owner by assigned source count, then submit that exact owner and the source revision. Keep the owner and the request ID when retrying. The owner commits a dispatch revision before calling its `SourceAcquisitionAdapter`. Record the returned observation with that revision. If the host gets an indeterminate result, keep the original attempt and reconcile it with the adapter. A planned handoff withdraws the route and waits for evidence that the old attempt is inactive before replacing the assignment. After a join or drain, `plan_source_placements()` proposes a bounded batch. The host supplies eligibility and applies each proposal against its source revision after any required retirement.
+
+After B binds Alice and Bob, B supplies each session's authorized targets through `set_subscriptions()`. The owner supplies a `ClusterRelayReader` for the exact camera stream and representation. B shares one remote read between the subscriptions, and `read_peer_demand()` reports two subscribers to that stream and representation. Closing Alice's handle leaves Bob's active. A subscriber that fills its queue sees `OVERRUN`. After a terminal relay result, resolve the current route again before opening a replacement handle. A relay chunk may contain up to 64 KiB.
+
+`read_source_directory()` returns current source records and a cursor per shard. Pass that cursor back to collect changed records, including tombstones. Each shard is read independently. A retryable source mutation may return `OUTCOME_UNKNOWN` if the runtime cannot confirm the decision. Reissue the same request ID, revision, and arguments to recover the result. The host owns callbacks and closes admission, binding, and relay handles before destroying the runtime.
+
+### Recovering a Failed Worker
+
+Once the host has confirmed that the old process stopped, call `retire_failed_worker()` on the shard-zero leader with its stable node ID, exact old worker incarnation, and a nonsecret reference to the evidence. A replacement process can then join with a fresh worker incarnation. The authority remembers retired incarnations across restart. If Alice's serving process crashed, reconnect her under a new session generation. If the failed worker owned a camera, reconcile its original attempt through the host adapter and record confirmed inactivity before moving its assignment. Process exit alone leaves the state at the origin unknown.
+
+### Replacing a Voter
+
+List spare replica identities in the initial shard map with `ClusterVoter::standby = true`. Start the selected spare with its own persistent data before running `add_voter()` on the shard leader. NuRaft catches it up as a nonvoting member, then commits its promotion. Use `read_local_authority()` on the quorum-confirmed leader to observe the committed configuration. Retry `BUSY` while a change is in progress. After the spare is voting, call `remove_voter()` for the old member. If the old member is the leader, call `transfer_leadership()` first and wait for the successor to report the current authority. Serialize maintenance for a shard. Each standby identity is provisioned once and remains bound to its own durable history. An exhausted standby list requires a new deployment plan.
+
+The host decides when to run the count planner and carries out its proposed handoffs. Bandwidth- and compute-aware placement belongs to the next iteration.
 
 ### Containerized Transport Tests
 
@@ -241,8 +295,13 @@ Run the suite on Linux x64 with Python and Docker Compose. For either vcpkg mode
 python3 tests/transport/run_compose.py --dependencies native
 python3 tests/transport/run_compose.py --dependencies manifest
 python3 tests/transport/run_compose.py --dependencies classic
+python3 tests/transport/run_compose.py --dependencies classic --nuraft
 ```
 
 The admission test reserves Alice's slot on a peer and makes the reply arrive after the client's deadline. The origin inspects the same key, first sees `PENDING`, then sees `BOUND` after the destination binds Alice's connection. Replaying Alice's reserve reports `BOUND` again. The destination refuses Bob's booking because its only slot is occupied. The test fixture seeds the local authority with both bookings.
+
+The worker test moves camera bytes across two containers, shares the read between two subscribers, and verifies that a draining worker can still report an earlier booking. The `--nuraft` profile adds three initial voters and a standby in separate containers. It drives source, session, and relay paths, then replaces a crashed worker and a voter in coordinator and peer mode. Configure `tests/transport` with `PATCHBAY_BUILD_NURAFT_PROBE=ON` and run CTest to exercise leader replacement, shard quorum loss, snapshot catch-up, and SQLite restart separately.
+
+The probes sometimes segfaulted at exit or aborted with `double free or corruption (fasttop)`. The crash backtraces showed OpenSSL's process-wide cleanup running while gRPC workers were releasing their thread-local OpenSSL state. When the probes can link OpenSSL through gRPC, they call `OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr)` before loading TLS credentials to keep OpenSSL from registering its exit handler. [gRPC initialization-order issue](https://github.com/grpc/grpc/pull/43171)
 
 Each run builds the probes and generates fresh credentials in a temporary directory, then removes the test containers and network before returning the result. The default test image is Ubuntu 24.04. Set `PATCHBAY_TEST_IMAGE` to a compatible image with the probes' and OpenSSL's runtime libraries when using a different SDK or dynamically linked system packages. Use `--openssl` to select a particular OpenSSL 3 executable.

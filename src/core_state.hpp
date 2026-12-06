@@ -26,6 +26,7 @@
 #include "session_admission.hpp"
 #include "session_booking_authority.hpp"
 #include "session_reservation.hpp"
+#include "session_ticket.hpp"
 
 namespace patchbay {
 
@@ -126,6 +127,10 @@ struct InMemoryCore::State {
     [[nodiscard]] static CoreStatus apply_source_observation(
         Source& source, const UpstreamObservation& observation);
 
+    [[nodiscard]] CoreUpdate assign_source(const SourceId& id, Source& source,
+                                           const NodeId&          owner,
+                                           const NodeIncarnation& incarnation);
+
     enum class SourceOperation : std::uint8_t { ACQUIRE, RETIRE, INSPECT };
 
     [[nodiscard]] std::optional<UpstreamObservation> dispatch_source(
@@ -153,29 +158,6 @@ struct InMemoryCore::State {
 [[nodiscard]] inline CoreUpdate core_update(CoreStatus    status,
                                             std::uint64_t revision = 0) {
     return {.status = status, .revision = revision};
-}
-
-[[nodiscard]] inline SessionAdmissionTicket admission_ticket(
-    const SessionReservationKey& key, const std::string& cluster_id) {
-    return {
-        .connection          = {.session_id = key.session_id,
-                                .generation = key.session_generation},
-        .serving_node_id     = key.serving_node_id,
-        .serving_incarnation = key.serving_incarnation,
-        .reservation_id      = key.reservation_id.value,
-        .cluster_id          = cluster_id,
-    };
-}
-
-[[nodiscard]] inline SessionReservationKey reservation_key(
-    const SessionAdmissionTicket& ticket) {
-    return {
-        .session_id          = ticket.connection.session_id,
-        .session_generation  = ticket.connection.generation,
-        .serving_node_id     = ticket.serving_node_id,
-        .serving_incarnation = ticket.serving_incarnation,
-        .reservation_id      = {.value = ticket.reservation_id},
-    };
 }
 
 }  // namespace patchbay

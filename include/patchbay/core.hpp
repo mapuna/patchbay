@@ -66,6 +66,7 @@ enum class CoreStatus : std::uint8_t {
     STALE_REVISION,
     BUSY,
     REVISION_EXHAUSTED,
+    OUTCOME_UNKNOWN,
 };
 
 struct CoreUpdate {
@@ -234,6 +235,7 @@ public:
         const RepresentationKey& representation) const;
 
 private:
+    friend class SourceAuthorityState;
     struct State;
     std::shared_ptr<State> state;
 };

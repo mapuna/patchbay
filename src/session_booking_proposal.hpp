@@ -95,8 +95,9 @@ namespace detail {
  * omit any nodes exhausted by previous attempts in the current round.
  * use the returned record as a snapshot when dispatching or resolving ingress.
  */
+template <typename Authority>
 [[nodiscard]] inline SessionBookingProposalResult propose_session_booking(
-    LocalSessionBookingAuthority& authority, const SessionId& session_id,
+    Authority& authority, const SessionId& session_id,
     SessionGeneration                        generation,
     std::span<const SessionBookingCandidate> candidates,
     const SessionReservationIdAllocator&     allocate_id) {

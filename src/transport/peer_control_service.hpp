@@ -1,9 +1,9 @@
 /*
  * handle peer control rpcs at a destination process using its admission
  * table. identify a peer for hello and require its current incarnation for
- * booking calls. check the complete key and the caller's authority before
- * reserving or inspecting a slot. return the original key with the local
- * decision so a caller can recover after a lost response.
+ * booking and load calls. check the complete key and the caller's authority
+ * before reserving, inspecting, or cancelling a slot. return the original key
+ * with the local decision so a caller can recover after a lost response.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -14,7 +14,9 @@
 
 #include <grpcpp/server_context.h>
 #include <grpcpp/support/status.h>
+#include <grpcpp/support/sync_stream.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -26,6 +28,7 @@
 #include "../session_admission.hpp"
 #include "peer_control.grpc.pb.h"
 #include "peer_identity.hpp"
+#include "peer_relay_io.hpp"
 #include "session_booking_wire.hpp"
 
 namespace patchbay::transport {
@@ -37,9 +40,19 @@ struct PeerControlMember {
     std::optional<NodeIncarnation> current_incarnation;
 };
 
-enum class PeerBookingOperation : std::uint8_t { RESERVE, INSPECT };
+enum class PeerBookingOperation : std::uint8_t { RESERVE, INSPECT, CANCEL };
 
 enum class PeerBookingAccess : std::uint8_t { ALLOWED, DENIED, UNAVAILABLE };
+
+struct PeerAuthorityOperations {
+    std::function<std::optional<v1::RaftExchangeReply>(const v1::RaftExchange&)>
+        exchange;
+    std::function<std::optional<v1::BookingCommandResult>(
+        std::uint64_t, const v1::BookingCommand&)>
+                                                                   submit;
+    std::function<std::optional<PeerControlMember>(const NodeId&)> find_voter;
+    std::function<bool( )> local_is_voter;
+};
 
 /*
  * look up a member in the local cluster. authorize the exact operation for
@@ -52,6 +65,10 @@ struct PeerControlPolicy {
                                     const NodeIncarnation&,
                                     const SessionReservationKey&)>
         authorize_booking;
+    // when configured, check that this listener still represents a worker.
+    std::function<bool( )>  local_is_current;
+    PeerRelayOperations     relays    = { };
+    PeerAuthorityOperations authority = { };
 };
 
 /*
@@ -60,15 +77,23 @@ struct PeerControlPolicy {
  */
 class PeerControlService final : public v1::PeerControl::Service {
 public:
-    PeerControlService(const NodeRegistration& local,
-                       SessionAdmission& destination, PeerControlPolicy policy)
+    PeerControlService(
+        const NodeRegistration& local, SessionAdmission& destination,
+        PeerControlPolicy                     policy,
+        const std::optional<NodeIncarnation>& replica = std::nullopt)
         : admission(destination),
           access(std::move(policy)),
           responder(encode_peer_identity(local)),
-          mode(local.mode) {
+          authority_responder(encode_peer_identity(local, replica)),
+          mode(local.mode),
+          session_limit(local.session_limit) {
         if (!access.find_member || !access.authorize_booking) {
             throw std::invalid_argument(
                 "peer control requires membership and authorization");
+        }
+        if (static_cast<bool>(access.relays.allowed) !=
+            static_cast<bool>(access.relays.open)) {
+            throw std::invalid_argument("incomplete peer relay operations");
         }
     }
 
@@ -77,7 +102,8 @@ public:
                        const v1::HelloRequest* request,
                        v1::HelloResponse*      response) override {
         try {
-            auto status = verify_caller(*context, request->caller( ), false);
+            auto status = verify_caller(*context, request->caller( ),
+                                        IdentityUse::DISCOVERY);
             if (!status.ok( )) {
                 return status;
             }
@@ -109,10 +135,64 @@ public:
                               PeerBookingOperation::INSPECT, *response);
     }
 
+    /* cancel only a pending booking. a completed bind wins the race. */
+    grpc::Status CancelSession(grpc::ServerContext*            context,
+                               const v1::CancelSessionRequest* request,
+                               v1::SessionBookingResponse* response) override {
+        return handle_booking(*context, request->caller( ), request->key( ),
+                              PeerBookingOperation::CANCEL, *response);
+    }
+
+    /* report a load sample for the exact process named by the caller. */
+    grpc::Status ReadLoad(grpc::ServerContext*       context,
+                          const v1::ReadLoadRequest* request,
+                          v1::ReadLoadResponse*      response) override {
+        try {
+            auto status = verify_process(*context, request->caller( ),
+                                         request->expected_destination( ));
+            if (!status.ok( )) {
+                return status;
+            }
+            const auto LOAD                 = admission.get( ).load( );
+            *response->mutable_responder( ) = responder;
+            response->set_session_limit(session_limit);
+            response->set_active_sessions(LOAD.active_sessions);
+            response->set_pending_reservations(LOAD.pending_reservations);
+            return grpc::Status::OK;
+        } catch (...) {
+            return {grpc::StatusCode::INTERNAL, "peer load read failed"};
+        }
+    }
+
+    grpc::Status OpenRelay(grpc::ServerContext*                context,
+                           const v1::OpenRelayRequest*         request,
+                           grpc::ServerWriter<v1::RelayFrame>* writer) override;
+
+    grpc::Status ExchangeRaft(grpc::ServerContext*    context,
+                              const v1::RaftExchange* request,
+                              v1::RaftExchangeReply*  response) override;
+
+    grpc::Status SubmitBooking(grpc::ServerContext*         context,
+                               const v1::BookingSubmission* request,
+                               v1::BookingSubmissionReply*  response) override;
+
 private:
+    enum class IdentityUse : std::uint8_t {
+        DISCOVERY,
+        WORKER,
+        VOTER,
+        SUBMISSION,
+        ENROLLMENT
+    };
+
+    [[nodiscard]] grpc::Status verify_process(
+        const grpc::ServerContext& context, const v1::PeerIdentity& caller,
+        const v1::NodeProcess& destination,
+        IdentityUse            use = IdentityUse::WORKER) const;
+
     [[nodiscard]] grpc::Status verify_caller(const grpc::ServerContext& context,
                                              const v1::PeerIdentity&    caller,
-                                             bool require_current) const {
+                                             IdentityUse use) const {
         const auto AUTH = context.auth_context( );
         if (!AUTH || !AUTH->IsPeerAuthenticated( )) {
             return {grpc::StatusCode::UNAUTHENTICATED,
@@ -122,7 +202,10 @@ private:
         if (NODE.value.empty( )) {
             return {grpc::StatusCode::INVALID_ARGUMENT, "missing peer node"};
         }
-        const auto MEMBER = access.find_member(NODE);
+        const auto& lookup = use == IdentityUse::VOTER
+                                 ? access.authority.find_voter
+                                 : access.find_member;
+        const auto  MEMBER = lookup ? lookup(NODE) : std::nullopt;
         if (!MEMBER) {
             return {grpc::StatusCode::UNAUTHENTICATED,
                     "peer identity rejected"};
@@ -136,13 +219,17 @@ private:
 
         // an absent incarnation cannot match any valid current-peer claim.
         const auto RESULT =
-            require_current
+            use != IdentityUse::DISCOVERY && use != IdentityUse::ENROLLMENT
                 ? verify_current_peer(
                       *AUTH, caller, EXPECTED,
                       MEMBER->current_incarnation.value_or(NodeIncarnation{ }))
                 : verify_hello_peer(*AUTH, caller, EXPECTED);
         switch (RESULT) {
             case PeerIdentityStatus::VERIFIED:
+                if (!has_local_role(use)) {
+                    return {grpc::StatusCode::FAILED_PRECONDITION,
+                            "destination is no longer a current process"};
+                }
                 return grpc::Status::OK;
             case PeerIdentityStatus::UNAUTHENTICATED:
             case PeerIdentityStatus::WRONG_CERTIFICATE:
@@ -158,12 +245,27 @@ private:
         }
     }
 
+    [[nodiscard]] bool has_local_role(IdentityUse use) const {
+        switch (use) {
+            case IdentityUse::DISCOVERY:
+                return true;
+            case IdentityUse::WORKER:
+                return !access.local_is_current || access.local_is_current( );
+            case IdentityUse::VOTER:
+            case IdentityUse::SUBMISSION:
+            case IdentityUse::ENROLLMENT:
+                return access.authority.local_is_voter &&
+                       access.authority.local_is_voter( );
+        }
+        return false;
+    }
+
     [[nodiscard]] grpc::Status handle_booking(
         const grpc::ServerContext& context, const v1::PeerIdentity& caller,
         const v1::ReservationKey& wire_key, PeerBookingOperation operation,
         v1::SessionBookingResponse& response) const {
         try {
-            auto status = verify_caller(context, caller, true);
+            auto status = verify_caller(context, caller, IdentityUse::WORKER);
             if (!status.ok( )) {
                 return status;
             }
@@ -191,11 +293,7 @@ private:
                         "booking operation denied"};
             }
 
-            const auto DECISION =
-                operation == PeerBookingOperation::RESERVE
-                    ? std::optional<SessionBookingResult>{admission.get( )
-                                                              .reserve(*KEY)}
-                    : admission.get( ).inspect(*KEY);
+            const auto DECISION = apply_booking(operation, *KEY);
             const auto OUTCOME =
                 DECISION ? encode_booking_outcome(*DECISION)
                          : std::optional{v1::BOOKING_OUTCOME_NO_RECORD};
@@ -211,10 +309,27 @@ private:
         }
     }
 
+    [[nodiscard]] std::optional<SessionBookingResult> apply_booking(
+        PeerBookingOperation         operation,
+        const SessionReservationKey& key) const {
+        switch (operation) {
+            case PeerBookingOperation::RESERVE:
+                return admission.get( ).reserve(key);
+            case PeerBookingOperation::CANCEL:
+                static_cast<void>(admission.get( ).try_cancel(key));
+                break;
+            case PeerBookingOperation::INSPECT:
+                break;
+        }
+        return admission.get( ).inspect(key);
+    }
+
     std::reference_wrapper<SessionAdmission> admission;
     PeerControlPolicy                        access;
     v1::PeerIdentity                         responder;
+    v1::PeerIdentity                         authority_responder;
     CoordinationMode                         mode;
+    std::size_t                              session_limit;
 };
 
 }  // namespace patchbay::transport

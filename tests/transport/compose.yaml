@@ -19,6 +19,18 @@ x-probe: &probe
       bind:
         create_host_path: false
     - type: bind
+      source: "${PATCHBAY_PEER_NODE_PROBE:?set the absolute path to patchbay_peer_node_probe}"
+      target: /peer-node-probe
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: "${PATCHBAY_PEER_RAFT_PROBE:-${PATCHBAY_PEER_NODE_PROBE}}"
+      target: /peer-raft-probe
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
       source: "${PATCHBAY_OPENSSL:?set the absolute path to the OpenSSL executable}"
       target: /openssl
       read_only: true
@@ -36,7 +48,29 @@ x-healthcheck: &healthcheck
   timeout: 4s
   retries: 10
 
+x-raft: &raft
+  <<: *probe
+  profiles: [raft]
+  networks: [probe]
+  tmpfs: ["/raft:mode=1777"]
+
 services:
+  raft-alpha:
+    <<: *raft
+    command: [/peer-raft-probe, raft-alpha, /credentials/root.crt, /credentials/raft-alpha]
+
+  raft-beta:
+    <<: *raft
+    command: [/peer-raft-probe, raft-beta, /credentials/root.crt, /credentials/raft-beta]
+
+  raft-gamma:
+    <<: *raft
+    command: [/peer-raft-probe, raft-gamma, /credentials/root.crt, /credentials/raft-gamma]
+
+  raft-delta:
+    <<: *raft
+    command: [/peer-raft-probe, raft-delta, /credentials/root.crt, /credentials/raft-delta]
+
   probe-server:
     <<: *probe
     command: [/probe, serve, "0.0.0.0:50051", /credentials/root.crt, /credentials/server, "1.3"]
@@ -78,9 +112,21 @@ services:
       <<: *healthcheck
       test: [CMD, /admission-probe, check, "127.0.0.1:50055", /credentials/root.crt, /credentials/client]
 
-  probe-client:
+  peer-beta:
     <<: *probe
     networks: [probe]
+    command: [/peer-node-probe, serve, /credentials/root.crt, /credentials/peer-beta]
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, /peer-node-probe, ready, /credentials/root.crt, /credentials/peer-alpha]
+
+  probe-client:
+    <<: *probe
+    networks:
+      probe:
+        aliases: [peer-alpha, raft-ingress, raft-restart]
+    environment:
+      PATCHBAY_RUN_RAFT: "${PATCHBAY_RUN_RAFT:-no}"
     depends_on:
       probe-server:
         condition: service_healthy
@@ -91,6 +137,8 @@ services:
       untrusted-server:
         condition: service_healthy
       admission-server:
+        condition: service_healthy
+      peer-beta:
         condition: service_healthy
     command:
       - /bin/sh
@@ -137,6 +185,11 @@ services:
 
         /admission-probe reject probe-server:50055 /credentials/root.crt /credentials/wrong_client
         /admission-probe run probe-server:50055 /credentials/root.crt /credentials/client
+        /peer-node-probe run /credentials/root.crt /credentials/peer-alpha
+        if [ "$$PATCHBAY_RUN_RAFT" = yes ]; then
+          /peer-raft-probe worker-exit /credentials/root.crt /credentials/raft-restart
+          /peer-raft-probe raft-ingress /credentials/root.crt /credentials/raft-ingress
+        fi
 
 networks:
   probe:

@@ -2,6 +2,8 @@
 
 Patchbay requires CMake 3.20 or newer and a C++20 compiler and standard library. The default core build needs only the platform toolchain. [CMake downloads](https://cmake.org/download/)
 
+The 0.1.0 release targets Linux. The Windows and macOS toolchain notes cover future release qualification.
+
 | Platform | Tools to Install | Verification |
 | --- | --- | --- |
 | Linux | GCC with C++ support (`g++`), the matching C++ standard library headers, and Make. [GCC C++ support](https://gcc.gnu.org/projects/cxx-status.html) | Built and tested with GCC 13.3 and CMake 4.5.1 on Ubuntu. |
@@ -50,3 +52,14 @@ Use classic mode to build with packages already installed in the selected vcpkg 
 cmake -S tests/transport -B build/probe-classic -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_MANIFEST_MODE=OFF
 cmake --build build/probe-classic --config Release
 ```
+
+### Peer Session Authority
+
+The optional networked runtime uses NuRaft and SQLite. Its Linux qualification used NuRaft 3.0.0 and SQLite 3.54.1 from the centralized vcpkg checkout. Install those packages alongside the transport dependencies in the same checkout or supply a compatible SDK prefix. This option uses preinstalled dependencies. The standalone manifest covers the transport probes that use gRPC alone.
+
+```sh
+cmake -S . -B build/peer-raft -DPATCHBAY_BUILD_PEER_RAFT=ON -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_MANIFEST_MODE=OFF
+cmake --build build/peer-raft --config Release
+```
+
+To run the in-process election and durability probe, configure `tests/transport` with `-DPATCHBAY_BUILD_NURAFT_PROBE=ON`, build it, and run CTest. The Compose runner accepts `--nuraft` with classic dependencies or a compatible SDK prefix. [NuRaft](https://github.com/eBay/NuRaft) · [SQLite](https://sqlite.org/)

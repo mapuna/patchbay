@@ -1,9 +1,8 @@
 /*
- * define the peer control messages for identifying a process, reserving a
- * client slot, and inspecting a booking. verify the peer's identity against
- * its tls certificate and cluster membership. before reserving a slot,
- * verify that the caller may dispatch the committed booking. a retry or
- * inspection uses the original key at the process named by that booking.
+ * define the peer messages for discovery, destination load and bookings,
+ * stream relays, and session shard replication. use the original booking
+ * key for retries. identify both processes and the current stream when
+ * opening a relay. carry voter ids and log positions on raft exchanges.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -59,6 +58,49 @@ message InspectSessionRequest {
     ReservationKey key    = 2;
 }
 
+message CancelSessionRequest {
+    PeerIdentity   caller = 1;
+    ReservationKey key    = 2;
+}
+
+message ReadLoadRequest {
+    PeerIdentity caller               = 1;
+    NodeProcess  expected_destination = 2;
+}
+
+message ReadLoadResponse {
+    PeerIdentity responder           = 1;
+    uint64       session_limit       = 2;
+    uint64       active_sessions     = 3;
+    uint64       pending_reservations = 4;
+}
+
+message RelayKey {
+    bytes       source_id            = 1;
+    NodeProcess owner                = 2;
+    optional uint64 ownership_generation = 3;
+    bytes       stream_instance_id   = 4;
+    bytes       representation       = 5;
+    NodeProcess receiver             = 6;
+}
+
+message OpenRelayRequest {
+    PeerIdentity caller = 1;
+    RelayKey     key    = 2;
+}
+
+message RelayStart {
+    PeerIdentity responder = 1;
+    RelayKey     key       = 2;
+}
+
+message RelayFrame {
+    oneof content {
+        RelayStart start = 1;
+        bytes      chunk = 2;
+    }
+}
+
 enum BookingOutcome {
     BOOKING_OUTCOME_UNSPECIFIED       = 0;
     BOOKING_OUTCOME_PENDING           = 1;
@@ -91,4 +133,255 @@ service PeerControl {
 
     // let an authorized caller read the decision without reserving a slot.
     rpc InspectSession(InspectSessionRequest) returns (SessionBookingResponse);
+
+    // release a pending slot for the exact key and report its retained state.
+    rpc CancelSession(CancelSessionRequest) returns (SessionBookingResponse);
+
+    // report destination load for placement without reserving a slot.
+    rpc ReadLoad(ReadLoadRequest) returns (ReadLoadResponse);
+
+    // relay an existing representation from its owner to one serving process.
+    rpc OpenRelay(OpenRelayRequest) returns (stream RelayFrame);
+
+    // carry the fixed shard's election and replication messages.
+    rpc ExchangeRaft(RaftExchange) returns (RaftExchangeReply);
+
+    // submit a booking command to a voter that currently leads its shard.
+    rpc SubmitBooking(BookingSubmission) returns (BookingSubmissionReply);
+}
+
+// commands applied after the session shard commits the enclosing log entry.
+// a read is also a command so a minority cannot answer from a stale cache.
+message BookingCommand {
+    message Read {
+        bytes session_id = 1;
+        optional uint64 generation = 2;
+    }
+    message Propose {
+        ReservationKey key = 1;
+        optional uint64 expected_revision = 2;
+    }
+    message Observe {
+        SessionBookingResponse reply = 1;
+        optional uint64 expected_revision = 2;
+    }
+    message Request {
+        bytes request_id              = 1;
+        bytes session_id              = 2;
+        optional uint64 generation    = 3;
+        bool restrict_destinations    = 4;
+        repeated bytes eligible_nodes = 5;
+        optional ReservationKey ticket = 6;
+        bool exhausted                 = 7;
+    }
+    oneof action {
+        Read read = 1;
+        Propose propose = 2;
+        Observe observe = 3;
+        Request request = 4;
+        SourceCommand source = 5;
+        WorkerCommand worker = 6;
+        bool authority_barrier = 7;
+    }
+}
+
+message BookingCommandResult {
+    message Record {
+        ReservationKey key = 1;
+        uint64 revision = 2;
+        BookingOutcome outcome = 3;
+    }
+    optional Record record = 1;
+    optional uint32 decision = 2;
+    optional bool request_matches = 3;
+    optional ReservationKey request_ticket = 4;
+    bool request_exhausted = 5;
+    SourceCommandResult source = 6;
+    WorkerCommandResult worker = 7;
+}
+
+enum WorkerStatus {
+    WORKER_STATUS_UNSPECIFIED = 0;
+    WORKER_STATUS_ACTIVE = 1;
+    WORKER_STATUS_DRAINING = 2;
+    WORKER_STATUS_LEFT = 3;
+}
+
+message WorkerCommand {
+    NodeProcess process = 1;
+    oneof action {
+        uint64 read_after = 2;
+        bool join = 3;
+        bool drain = 4;
+        bool leave = 5;
+        bytes retire_failed_evidence = 6;
+    }
+}
+
+message WorkerRecord {
+    NodeProcess process = 1;
+    uint64 revision = 2;
+    WorkerStatus status = 3;
+    optional bytes failure_evidence = 4;
+}
+
+message WorkerCommandResult {
+    uint32 status = 1;
+    uint64 cursor = 2;
+    repeated WorkerRecord changes = 3;
+}
+
+message AuthoritySnapshot {
+    message BookingRequest {
+        bytes arguments = 1;
+        optional ReservationKey ticket = 2;
+        bool exhausted = 3;
+    }
+    message Source {
+        SourceDirectoryRecord record = 1;
+        uint64 directory_revision = 2;
+        uint64 last_generation = 3;
+        optional bytes attempt_stream = 4;
+        repeated bytes stream_ids = 5;
+    }
+    message SourceReply {
+        bytes command = 1;
+        SourceCommandResult result = 2;
+    }
+    uint32 version = 1;
+    bytes cluster_id = 2;
+    uint64 shard = 3;
+    uint32 mode = 4;
+    repeated BookingCommandResult.Record bookings = 5;
+    repeated bytes reservation_ids = 6;
+    repeated BookingRequest requests = 7;
+    repeated Source sources = 8;
+    uint64 directory_revision = 9;
+    repeated bytes attempt_ids = 10;
+    repeated SourceReply source_replies = 11;
+    repeated WorkerRecord workers = 12;
+}
+
+message SourceOwnerRecord {
+    bytes source_id = 1;
+    NodeProcess owner = 2;
+    optional uint64 generation = 3;
+}
+
+message SourceAttemptRecord {
+    SourceOwnerRecord assignment = 1;
+    bytes attempt_id = 2;
+}
+
+message SourceObservationRecord {
+    SourceAttemptRecord attempt = 1;
+    optional uint64 revision = 2;
+    oneof outcome {
+        bool unknown = 3;
+        bool in_progress = 4;
+        bytes ready_stream = 5;
+        bytes inactivity_evidence = 6;
+    }
+}
+
+message SourceDirectoryRecord {
+    bytes id = 1;
+    uint64 revision = 2;
+    bytes definition = 3;
+    SourceOwnerRecord assignment = 4;
+    SourceAttemptRecord attempt = 5;
+    SourceObservationRecord observation = 6;
+    bool retiring = 7;
+    bool removed = 8;
+    bool removal_pending = 9;
+}
+
+message SourceCommand {
+    enum Dispatch {
+        DISPATCH_UNSPECIFIED = 0;
+        DISPATCH_ACQUIRE = 1;
+        DISPATCH_RETIRE = 2;
+        DISPATCH_INSPECT = 3;
+    }
+    message List {
+        optional uint64 cursor = 1;
+    }
+    message Begin {
+        SourceAttemptRecord attempt = 1;
+        Dispatch operation = 2;
+    }
+    bytes source_id = 1;
+    bytes request_id = 2;
+    optional uint64 expected_revision = 3;
+    oneof operation {
+        bool read = 4;
+        List list = 5;
+        bytes register_definition = 6;
+        bytes update_definition = 7;
+        NodeProcess assign = 8;
+        bytes authorize_attempt = 9;
+        SourceAttemptRecord retire = 10;
+        bool remove = 11;
+        Begin begin_dispatch = 12;
+        SourceObservationRecord observe = 13;
+    }
+}
+
+message SourceCommandResult {
+    uint32 status = 1;
+    uint64 revision = 2;
+    SourceDirectoryRecord source = 3;
+    optional uint64 cursor = 4;
+    repeated SourceDirectoryRecord entries = 5;
+    bool more = 6;
+}
+
+message StoredRaftEntry {
+    uint64 term      = 1;
+    uint32 kind      = 2;
+    optional bytes contents = 3;
+    uint64 timestamp = 4;
+    optional uint32 checksum = 5;
+}
+
+message StoredRaftPack {
+    repeated StoredRaftEntry entries = 1;
+}
+
+message RaftExchange {
+    PeerIdentity caller      = 1;
+    NodeProcess  destination = 2;
+    uint64 shard             = 3;
+    int32 source             = 4;
+    int32 target             = 5;
+    uint32 kind              = 6;
+    uint64 term              = 7;
+    uint64 last_term         = 8;
+    uint64 last_index        = 9;
+    uint64 commit_index      = 10;
+    repeated StoredRaftEntry entries = 11;
+}
+
+message RaftExchangeReply {
+    PeerIdentity responder = 1;
+    int32 source           = 2;
+    int32 target           = 3;
+    uint32 kind            = 4;
+    uint64 term            = 5;
+    uint64 next_index      = 6;
+    bool accepted          = 7;
+    int64 batch_hint       = 8;
+    optional bytes context = 9;
+}
+
+message BookingSubmission {
+    PeerIdentity caller      = 1;
+    NodeProcess  destination = 2;
+    uint64 shard             = 3;
+    BookingCommand command   = 4;
+}
+
+message BookingSubmissionReply {
+    PeerIdentity responder    = 1;
+    BookingCommandResult result = 2;
 }
