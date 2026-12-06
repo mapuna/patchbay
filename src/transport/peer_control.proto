@@ -1,0 +1,94 @@
+/*
+ * define the peer control messages for identifying a process, reserving a
+ * client slot, and inspecting a booking. verify the peer's identity against
+ * its tls certificate and cluster membership. before reserving a slot,
+ * verify that the caller may dispatch the committed booking. a retry or
+ * inspection uses the original key at the process named by that booking.
+ *
+ * Author: Anupam Gupta <mapuna@gmail.com>
+ * Copyright: Anupam Gupta <mapuna@gmail.com>
+ */
+
+syntax = "proto3";
+
+package patchbay.transport.v1;
+
+enum CoordinationMode {
+    COORDINATION_MODE_UNSPECIFIED = 0;
+    COORDINATION_MODE_COORDINATOR = 1;
+    COORDINATION_MODE_PEER        = 2;
+}
+
+message NodeProcess {
+    bytes node_id     = 1;
+    bytes incarnation = 2;
+}
+
+// bind these claims to the peer verified by mutual tls and cluster membership.
+message PeerIdentity {
+    bytes            cluster_id = 1;
+    CoordinationMode mode       = 2;
+    // the initial supported version is 1. zero is invalid.
+    uint32      protocol_version = 3;
+    NodeProcess process          = 4;
+}
+
+message HelloRequest {
+    PeerIdentity caller = 1;
+    // bootstrap can know the expected node before learning its incarnation.
+    bytes expected_node_id = 2;
+}
+
+message HelloResponse { PeerIdentity responder = 1; }
+
+message ReservationKey {
+    bytes session_id = 1;
+    // zero is a valid generation. require presence before using the key.
+    optional uint64 session_generation = 2;
+    NodeProcess     destination        = 3;
+    bytes           reservation_id     = 4;
+}
+
+message ReserveSessionRequest {
+    PeerIdentity   caller = 1;
+    ReservationKey key    = 2;
+}
+
+message InspectSessionRequest {
+    PeerIdentity   caller = 1;
+    ReservationKey key    = 2;
+}
+
+enum BookingOutcome {
+    BOOKING_OUTCOME_UNSPECIFIED       = 0;
+    BOOKING_OUTCOME_PENDING           = 1;
+    BOOKING_OUTCOME_BOUND             = 2;
+    BOOKING_OUTCOME_CANCELLED         = 3;
+    BOOKING_OUTCOME_EXPIRED           = 4;
+    BOOKING_OUTCOME_FULL              = 5;
+    BOOKING_OUTCOME_ID_CONFLICT       = 6;
+    BOOKING_OUTCOME_WRONG_DESTINATION = 7;
+    // inspect could not find this id at the named process. keep reconciling:
+    // delivery of the original reserve request may still be in flight.
+    BOOKING_OUTCOME_NO_RECORD = 8;
+}
+
+message SessionBookingResponse {
+    // match this process and the echoed key against the original booking.
+    PeerIdentity   responder = 1;
+    ReservationKey key       = 2;
+    BookingOutcome outcome   = 3;
+}
+
+service PeerControl {
+    // identify the peer on an authenticated connection without granting roles.
+    rpc Hello(HelloRequest) returns (HelloResponse);
+
+    // verify that the caller may dispatch this committed booking before
+    // reserving at its exact destination. a replay keeps the original key
+    // and the deadline set by the destination's local clock.
+    rpc ReserveSession(ReserveSessionRequest) returns (SessionBookingResponse);
+
+    // let an authorized caller read the decision without reserving a slot.
+    rpc InspectSession(InspectSessionRequest) returns (SessionBookingResponse);
+}

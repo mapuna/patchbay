@@ -1,0 +1,17 @@
+{
+    "name": "patchbay-transport-probe",
+    "version-string": "0.1.0",
+    "builtin-baseline": "ed403b337098c6dab8fbdf4dfdba9ec89612eb27",
+    "dependencies": [
+        {
+            "name": "grpc",
+            "version>=": "1.84.0",
+            "features": ["codegen"]
+        },
+        {
+            "name": "openssl",
+            "features": ["tools"]
+        },
+        "protobuf"
+    ]
+}

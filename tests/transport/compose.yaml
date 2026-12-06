@@ -1,0 +1,143 @@
+name: patchbay-transport-probe
+
+x-probe: &probe
+  image: "${PATCHBAY_TEST_IMAGE:-ubuntu:24.04}"
+  user: "${PATCHBAY_TEST_USER:?set the credential owner's UID:GID}"
+  init: true
+  read_only: true
+  volumes:
+    - type: bind
+      source: "${PATCHBAY_PROBE:?set the absolute path to patchbay_transport_probe}"
+      target: /probe
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: "${PATCHBAY_ADMISSION_TRANSPORT_PROBE:?set the absolute path to patchbay_admission_transport_probe}"
+      target: /admission-probe
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: "${PATCHBAY_OPENSSL:?set the absolute path to the OpenSSL executable}"
+      target: /openssl
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: "${PATCHBAY_TEST_CERTS:?set the absolute path to the generated credentials}"
+      target: /credentials
+      read_only: true
+      bind:
+        create_host_path: false
+
+x-healthcheck: &healthcheck
+  interval: 1s
+  timeout: 4s
+  retries: 10
+
+services:
+  probe-server:
+    <<: *probe
+    command: [/probe, serve, "0.0.0.0:50051", /credentials/root.crt, /credentials/server, "1.3"]
+    networks: [probe]
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD-SHELL, "/probe call 127.0.0.1:50051 /credentials/root.crt /credentials/client 1.3 | grep -Fxq node-a.patchbay.test"]
+
+  # the control listeners share the server's network name on separate ports.
+  tls12-server:
+    <<: *probe
+    network_mode: service:probe-server
+    command: [/probe, serve, "0.0.0.0:50052", /credentials/root.crt, /credentials/server, "1.2"]
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD-SHELL, "/probe call 127.0.0.1:50052 /credentials/root.crt /credentials/client 1.2 | grep -Fxq node-a.patchbay.test"]
+
+  wrong-name-server:
+    <<: *probe
+    network_mode: service:probe-server
+    command: [/probe, serve, "0.0.0.0:50053", /credentials/root.crt, /credentials/wrong_server, "1.3"]
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD-SHELL, "/probe call 127.0.0.2:50053 /credentials/root.crt /credentials/client 1.3 | grep -Fxq node-a.patchbay.test"]
+
+  untrusted-server:
+    <<: *probe
+    network_mode: service:probe-server
+    command: [/probe, serve, "0.0.0.0:50054", /credentials/root.crt, /credentials/foreign_server, "1.3"]
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD-SHELL, "/probe call 127.0.0.1:50054 /credentials/foreign.crt /credentials/client 1.3 | grep -Fxq node-a.patchbay.test"]
+
+  admission-server:
+    <<: *probe
+    network_mode: service:probe-server
+    command: [/admission-probe, serve, "0.0.0.0:50055", /credentials/root.crt, /credentials/server]
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, /admission-probe, check, "127.0.0.1:50055", /credentials/root.crt, /credentials/client]
+
+  probe-client:
+    <<: *probe
+    networks: [probe]
+    depends_on:
+      probe-server:
+        condition: service_healthy
+      tls12-server:
+        condition: service_healthy
+      wrong-name-server:
+        condition: service_healthy
+      untrusted-server:
+        condition: service_healthy
+      admission-server:
+        condition: service_healthy
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        expect() {
+          label="$$1"
+          expected="$$2"
+          endpoint="$$3"
+          client="$$4"
+          protocol="$$5"
+          reply=$$(/probe call "$$endpoint" /credentials/root.crt "$$client" "$$protocol")
+          status=$${reply%% *}
+          if [ "$$status" != "$$expected" ]; then
+            printf '%s: expected status %s, got %s\n' "$$label" "$$expected" "$$reply" >&2
+            return 1
+          fi
+          if [ "$$expected" = 0 ]; then
+            printf '%s\n' "$$reply" | grep -Fxq node-a.patchbay.test
+          fi
+          printf '%s passed\n' "$$label"
+        }
+
+        expect "TLS 1.3" 0 probe-server:50051 /credentials/client 1.3
+        handshake=$$(/openssl s_client -connect probe-server:50051 -brief \
+          -alpn h2 -verify_hostname probe-server -verify_return_error \
+          -CAfile /credentials/root.crt -cert /credentials/client.crt \
+          -key /credentials/client.key </dev/null 2>&1)
+        printf '%s\n' "$$handshake" | grep -Fxq 'Protocol version: TLSv1.3'
+        printf '%s\n' "$$handshake" | grep -Fxq 'Verification: OK'
+        printf '%s\n' "OpenSSL confirmed TLS 1.3"
+
+        expect "TLS 1.2 dialer" 14 probe-server:50051 /credentials/client 1.2
+        expect "Plaintext dialer" 14 probe-server:50051 - plain
+        expect "Missing client certificate" 14 probe-server:50051 - 1.3
+        expect "Untrusted client issuer" 14 probe-server:50051 /credentials/foreign_client 1.3
+        expect "Wrong client DNS name" 7 probe-server:50051 /credentials/wrong_client 1.3
+        expect "Client URI in place of DNS name" 7 probe-server:50051 /credentials/uri_client 1.3
+        expect "TLS 1.2 control" 0 probe-server:50052 /credentials/client 1.2
+        expect "TLS 1.2 listener" 14 probe-server:50052 /credentials/client 1.3
+        expect "Wrong server DNS name" 14 probe-server:50053 /credentials/client 1.3
+        expect "Untrusted server issuer" 14 probe-server:50054 /credentials/client 1.3
+        expect "Authenticated client after rejections" 0 probe-server:50051 /credentials/client 1.3
+
+        /admission-probe reject probe-server:50055 /credentials/root.crt /credentials/wrong_client
+        /admission-probe run probe-server:50055 /credentials/root.crt /credentials/client
+
+networks:
+  probe:
+    internal: true

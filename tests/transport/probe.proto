@@ -1,0 +1,11 @@
+// checks whether the transport presents the expected authenticated client.
+syntax = "proto3";
+
+package qualification;
+
+service PeerProbe { rpc Check(CheckRequest) returns (CheckReply); }
+
+// the service reads the client identity from the authenticated connection.
+message CheckRequest {}
+
+message CheckReply { string peer_dns = 1; }
