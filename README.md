@@ -2,19 +2,40 @@
 
 Patchbay helps a C++20 application distribute live streams across workers. It decides which worker reads an upstream source, which worker serves a client or sink, and how to get each subscribed stream to that worker. You keep your application's protocols, authentication, source credentials, and processing code.
 
-## Versioning
-
-Patchbay uses `X.Y.Z`. Increment `X` for major refactors or changes to the library's design paradigm, `Y` for substantial feature enhancements within the existing design, and `Z` for hotfixes. Reset the lower components when a higher component advances.
-
-**0.2.0** adds concurrent in-memory admission and filters eligible workers before querying peer load. **0.1.0** is the baseline before those performance changes. [Benchmark results](BENCHMARKS.md)
-
-Update the library's CMake version, the standalone chat's project version, and the transport-probe manifest together for each release.
-
 ## Why Place Sources and Sessions Separately
 
-Suppose a video service reads one camera and serves 500 viewers. Sending all viewers to the camera's worker makes that worker carry the entire egress load. Opening the camera independently on each serving worker can waste bandwidth or exhaust the camera's upstream connection limit. With Patchbay, worker A reads the camera, workers B and C reserve and serve viewer sessions, and each receiving worker can share one relay of a compatible representation among its viewers. The same arrangement works for an inference stream, a live sensor feed, or text, provided the host implements the source and delivery adapters.
+Suppose a video service reads one camera. Sending every viewer to the camera's worker concentrates viewer traffic there. Opening another camera connection on every serving worker uses more of the camera's connection capacity. Patchbay places the read on one worker and lets other workers serve the viewers from shared relays. The same arrangement works for an inference stream, a live sensor feed, or text, using the host's own protocols.
 
-The combination is the point. A load balancer can spread connections, a broker can fan out messages, and a consensus store can record ownership. Patchbay connects those decisions to the lifetime of an external source attempt and to a reservation at a particular serving process. It can distinguish a current stream from bytes left over from a replaced upstream, and a current connection from a delayed close for an earlier session generation.
+```mermaid
+flowchart LR
+    accTitle: One Camera Read and Two Relays
+    accDescr: Worker A reads one camera connection. It relays one copy to worker B for two viewers and one copy to worker C for two more viewers.
+
+    camera["Camera"] -->|"1 upstream stream"| owner["Worker A<br/>Owns the camera"]
+    owner -->|"1 peer relay"| worker_b["Worker B<br/>Serves viewers"]
+    owner -->|"1 peer relay"| worker_c["Worker C<br/>Serves viewers"]
+    worker_b -->|"2 client streams"| viewers_b(["Alice and Bob"])
+    worker_c -->|"2 client streams"| viewers_c(["Carol and Dan"])
+```
+
+The arrows show video flow. Worker A opens the camera connection. Workers B and C each receive one copy of the same authorized representation and deliver it to their own viewers. A worker can own a different source while it serves viewers for this one.
+
+### What Relay Sharing Saves
+
+_For one camera with viewers spread across the same two receiving workers, the bars count a separate inter-worker copy per viewer. The line counts one shared copy per receiving worker. At 16 viewers, the counts are 16 and 2. Each viewer still gets its own delivery stream._
+
+```mermaid
+xychart-beta
+    title "Relay Copies for One Camera"
+    x-axis "Viewers across workers B and C" ["2", "4", "8", "16"]
+    y-axis "Inter-worker stream copies" 0 --> 18
+    bar [2, 4, 8, 16]
+    line [2, 2, 2, 2]
+```
+
+This example counts copies of a single shareable representation. Viewers who need different outputs, such as blurred and full video, can require separate relays. Adding a receiving worker can also add a relay.
+
+A load balancer can spread connections, a broker can fan out messages, and a consensus store can record ownership. Patchbay connects those decisions to the lifetime of an external source attempt and to a reservation at a particular serving process. It can distinguish a current stream from bytes left over from a replaced upstream, and a current connection from a delayed close for an earlier session generation.
 
 ## Design and Guarantees
 
@@ -38,6 +59,38 @@ Patchbay keeps one current authority grant per source. An isolated worker can st
 4. Supply the complete set of authorized subscriptions. For each target, use a local reader or the current peer relay and keep the resulting handle while the subscription is active.
 
 The standalone chat is a working host built against the installed package. It shows separate publisher and viewer placement, shared relays, reconnects, and source handoff in both cluster modes. [Chat example](examples/chat/README.md) · [Linux deployment](DEPLOYMENT.md)
+
+### A Viewer Joins
+
+Alice connects to the host's ingress, which books a slot on worker B. Worker A already owns the camera. The authority in the diagram is a role inside the Patchbay cluster. The host handles authentication, the redirect, and video delivery.
+
+```mermaid
+sequenceDiagram
+    accTitle: Viewer Admission and Relay
+    accDescr: The ingress records a booking and reserves capacity on worker B before redirecting Alice there. Worker B binds her session, checks her access, and obtains the stream from worker A as needed.
+    actor viewer as Alice
+    participant ingress as Host ingress
+    participant authority as Patchbay authority
+    participant worker_b as Worker B
+    participant owner as Worker A
+
+    viewer->>ingress: Connect and authenticate
+    ingress->>authority: Commit a booking for worker B
+    authority-->>ingress: Booking committed
+    ingress->>worker_b: Reserve the booked slot
+    worker_b-->>ingress: Slot reserved
+    ingress->>authority: Record the reservation outcome
+    ingress-->>viewer: Direct Alice to worker B with a ticket
+    viewer->>worker_b: Present the ticket
+    Note over worker_b: Bind the slot<br/>Authorize the subscription
+    opt Worker B needs a relay
+        worker_b->>owner: Request the current camera stream
+        owner-->>worker_b: Relay live video
+    end
+    worker_b-->>viewer: Deliver live video
+```
+
+A ticket holds a slot at the chosen worker. The host still decides which sources and representations Alice may receive.
 
 ### First Admission
 
@@ -114,7 +167,25 @@ See the reference for the types, reservation recovery examples, and source-adapt
 
 ## Source Ownership and Recovery
 
-Keeping one physical upstream session per logical source depends on what the origin and its adapter can establish. A planned handoff withdraws the route and waits for the adapter to report that the exact former attempt is inactive. After a failure, an isolated worker may still be reading the source. The host must reconcile that attempt before Patchbay can place the replacement. Data produced during the interruption may be lost.
+An isolated worker may still be reading the camera. During handoff, Patchbay withdraws the current route and waits for the host adapter to confirm that the exact upstream attempt has ended.
+
+```mermaid
+flowchart LR
+    accTitle: Camera Handoff After a Failure
+    accDescr: During handoff the camera route is unavailable while the old upstream attempt is uncertain. After the host confirms the attempt is inactive, worker C can open the camera and worker B can relay from it.
+
+    handoff["Withdraw the camera route"]
+    evidence{"Old attempt<br/>confirmed inactive?"}
+    waiting["Inspect or retire<br/>the old attempt"]
+    replacement["Assign camera to C<br/>C opens and reports ready"]
+    handoff --> evidence
+    evidence -->|"Unknown"| waiting
+    waiting -.->|"Check again"| evidence
+    evidence -->|"Confirmed"| replacement
+    replacement --> delivery["B relays from C"]
+```
+
+Alice can stay connected to worker B while the upstream route changes. Worker C can serve its own viewers from the camera directly. Video produced during the interruption may be lost.
 
 ## Coordination and Placement
 
@@ -203,3 +274,11 @@ The worker test moves camera bytes across two containers, shares the read betwee
 The probes sometimes segfaulted at exit or aborted with `double free or corruption (fasttop)`. The crash backtraces showed OpenSSL's process-wide cleanup running while gRPC workers were releasing their thread-local OpenSSL state. When the probes can link OpenSSL through gRPC, they call `OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr)` before loading TLS credentials to keep OpenSSL from registering its exit handler. [gRPC initialization-order issue](https://github.com/grpc/grpc/pull/43171)
 
 Each run builds the probes and generates fresh credentials in a temporary directory, then removes the test containers and network before returning the result. The default test image is Ubuntu 24.04. Set `PATCHBAY_TEST_IMAGE` to a compatible image with the probes' and OpenSSL's runtime libraries when using a different SDK or dynamically linked system packages. Use `--openssl` to select a particular OpenSSL 3 executable.
+
+## Versioning
+
+Patchbay uses `X.Y.Z`. Increment `X` for major refactors or changes to the library's design paradigm, `Y` for substantial feature enhancements within the existing design, and `Z` for hotfixes. Reset the lower components when a higher component advances.
+
+**0.2.0** adds concurrent in-memory admission and filters eligible workers before querying peer load. **0.1.0** is the baseline before those performance changes. [Benchmark results](BENCHMARKS.md)
+
+Update the library's CMake version, the standalone chat's project version, and the transport-probe manifest together for each release.
