@@ -10,6 +10,7 @@
 
 #include "peer_control_node.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -147,14 +148,19 @@ std::vector<NodeId> PeerControlNode::active_workers( ) const {
     return result;
 }
 
-std::vector<SessionBookingCandidate> PeerControlNode::session_candidates( ) {
+std::vector<SessionBookingCandidate> PeerControlNode::session_candidates(
+    std::optional<std::span<const NodeId>> eligible) {
     std::vector<SessionBookingCandidate> result;
     if (!current(local.node_id, local.incarnation)) {
         return result;
     }
     for (const auto& [endpoint, worker] : membership.active_workers( )) {
-        const auto&                    node        = endpoint.node;
-        const auto&                    incarnation = worker.incarnation;
+        const auto& node        = endpoint.node;
+        const auto& incarnation = worker.incarnation;
+        if (eligible &&
+            std::ranges::find(*eligible, node) == eligible->end( )) {
+            continue;
+        }
         std::optional<PeerSessionLoad> load;
         if (node == local.node_id) {
             if (incarnation == local.incarnation) {

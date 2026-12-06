@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -340,21 +341,14 @@ private:
 
     [[nodiscard]] SessionReserveResult place(
         const SessionAdmissionRequest& request, v1::BookingCommand& identity) {
-        auto& control    = peer.get( ).control( );
-        auto  candidates = control.session_candidates( );
-        if (request.eligible_nodes) {
-            const auto& eligible = *request.eligible_nodes;
-            std::erase_if(
-                candidates,
-                [&eligible](const SessionBookingCandidate& candidate) {
-                    return std::ranges::find(eligible,
-                                             candidate.placement.node_id) ==
-                           eligible.end( );
-                });
-        }
+        auto&       control    = peer.get( ).control( );
+        const auto& eligible   = request.eligible_nodes;
+        const auto  CANDIDATES = control.session_candidates(
+            eligible ? std::optional<std::span<const NodeId>>{*eligible}
+                     : std::nullopt);
         const auto& connection = request.connection;
         const auto  RESULT     = admit_local_session(
-            authority, connection.session_id, connection.generation, candidates,
+            authority, connection.session_id, connection.generation, CANDIDATES,
             {.allocate_id = [this, &request] { return allocate_id(request); },
                   .find_endpoint =
                       [&control](const SessionReservationKey& key) {
@@ -373,7 +367,7 @@ private:
                        std::get_if<SessionIngressStatus>(&RESULT);
                    status != nullptr &&
                    *status == SessionIngressStatus::NO_CANDIDATE) {
-            if (missing_candidate(control, request, candidates)) {
+            if (missing_candidate(control, request, CANDIDATES)) {
                 return SessionReserveFailure::AUTHORITY_UNAVAILABLE;
             }
             identity.mutable_request( )->set_exhausted(true);

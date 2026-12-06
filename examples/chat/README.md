@@ -6,7 +6,7 @@ Each user publishes a named text source and opens a separate viewer connection. 
 
 ## Build
 
-Build and install Patchbay with its cluster component. Configure the chat separately against the install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
+Build and install Patchbay 0.2.0 with its cluster component. Configure the chat separately against that install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
 
 ```sh
 cmake -S . -B build/patchbay \
@@ -64,26 +64,121 @@ python3 examples/chat/run_demo.py --bin build/chat
 
 The script runs the terminal client on one worker and the distributed scenario in both startup modes. It checks that Alice’s publishing and viewing can land on different workers, that two viewers share a relay, and that revoking Bob’s subscription leaves Carol’s delivery intact. It removes the viewer worker from the application network and checks that the terminal reconnects through a different worker, restores its subscriptions and continues receiving the original upstream. Finally it isolates Alice’s source owner from the authority while keeping its origin connection intact. The origin log shows the old attempt close before the new owner opens a distinct stream instance. CTest also checks that a stalled reader overruns its bounded queue while a fast reader continues.
 
-## Two Linux Hosts Over a VPN
+## Multiple Linux Hosts
 
-On the two hosts, make `alpha-raft` and `beta-raft` resolve to the respective VPN addresses. The demo certificates use those exact DNS names as their sole DNS subject alternative names. Keep `root.crt` and the worker’s own `.crt` and `.key` in its certificate directory. The configuration must list the same members in the same order on both hosts. Use separate terminals for the origin and worker processes, and restrict access to their listening ports to the VPN. Replace the two chat IPs below with the host VPN addresses and run the matching worker on each host.
+Build the three binaries using the [build instructions](#build). The same build can run on machines with compatible Linux runtimes. Run one `chat-node` per host and one `chat-origin` for the deployment. The example below places the origin on `alpha`. Users run `chat` from any approved client machine that can reach the origin and the worker addresses in admission tickets. Publishers and viewer sessions are independent of the physical machine running the terminal.
 
-```sh
-# host A
-build/chat/chat-origin 0.0.0.0:9100
-build/chat/chat-node peer alpha first ./alpha-state ./certs 10.0.0.1:9100 \
-  alpha,10.0.0.1:9110,alpha-raft:9120 beta,10.0.0.2:9110,beta-raft:9120
+### LAN Addresses and Ports
 
-# host B
-build/chat/chat-node peer beta first ./beta-state ./certs 10.0.0.1:9100 \
-  alpha,10.0.0.1:9110,alpha-raft:9120 beta,10.0.0.2:9110,beta-raft:9120
+Give each worker a stable IPv4 address. Publish the following names in internal DNS, or add equivalent entries to `/etc/hosts` on the workers and trusted clients. Replace the sample IPs with addresses on your LAN.
 
-# from either host
-build/chat/chat 10.0.0.1:9100 10.0.0.1:9110,10.0.0.2:9110 Alice alpha beta
-build/chat/chat 10.0.0.1:9100 10.0.0.1:9110,10.0.0.2:9110 Bob beta alpha
+| Worker | IPv4 Address | Application Name | Peer TLS Name |
+| --- | --- | --- | --- |
+| `alpha` | `10.20.0.11` | `alpha.chat.test` | `alpha-raft.chat.test` |
+| `beta` | `10.20.0.12` | `beta.chat.test` | `beta-raft.chat.test` |
+| `gamma` | `10.20.0.13` | `gamma.chat.test` | `gamma-raft.chat.test` |
+
+| TCP Port | Destination | Allowed Initiators |
+| --- | --- | --- |
+| `9100` | `chat-origin` on `alpha` | Workers that access the origin and approved client hosts that publish text. |
+| `9110` | The application listener on every worker | Approved client hosts. A terminal connects first to an ingress worker and then to the worker named in its ticket. |
+| `9120` | The Patchbay listener on every worker | The other configured workers. Patchbay uses mutual TLS for Raft and relays. |
+
+The application ports carry plain TCP. Both accept trusted demo commands, including origin retirement and worker-side access withdrawal. Limit access to the demo machines and participants authorized to operate the deployment. The worker binds its two ports on all IPv4 interfaces, so apply the allowlist on each host.
+
+### Shared Worker Configuration and Certificates
+
+Create `$HOME/patchbay-chat` on each worker. Save this Bash configuration as `$HOME/patchbay-chat/cluster.sh` on every worker and on the demo certificate signer. Add one tuple per additional host in the same order in every copy. Each newly provisioned deployment derives its voter IDs from that order. The example makes all listed workers voters. It uses one group in `coordinator` mode and the same voter set in both shards in `peer` mode. Two hosts require both votes. Three hosts keep quorum when one drops out.
+
+```bash
+chat_mode=peer
+origin_host=alpha.chat.test
+members=(
+  alpha,alpha.chat.test:9110,alpha-raft.chat.test:9120
+  beta,beta.chat.test:9110,beta-raft.chat.test:9120
+  gamma,gamma.chat.test:9110,gamma-raft.chat.test:9120
+)
 ```
 
-For an outage exercise, the scripted scenario uses three voters so that the surviving two still have quorum.
+Use your private CA to issue each worker a certificate usable for client and server authentication, with the peer hostname as its sole DNS subject alternative name. For a short-lived demo, run the following on the signer in a new directory. It reads the roster and issues one certificate per worker with OpenSSL. [OpenSSL certificate commands](https://docs.openssl.org/3.0/man1/openssl-x509/)
+
+```bash
+(
+  set -e
+  umask 077
+  source "$HOME/patchbay-chat/cluster.sh"
+  mkdir "$HOME/patchbay-chat/ca"
+  cd "$HOME/patchbay-chat/ca"
+
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+    -subj '/CN=Patchbay chat test CA' \
+    -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout root.key -out root.crt
+
+  for member in "${members[@]}"; do
+    node=${member%%,*}
+    peer=${member##*,}
+    dns=${peer%:*}
+    openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$node" \
+      -keyout "$node.key" -out "$node.csr"
+    printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$dns" \
+      >"$node.ext"
+    openssl x509 -req -in "$node.csr" -CA root.crt -CAkey root.key \
+      -CAcreateserial -days 7 -extfile "$node.ext" -out "$node.crt"
+  done
+)
+```
+
+Install `root.crt` and that worker’s own `<node>.crt` and `<node>.key` in `$HOME/patchbay-chat/certs` on each worker. Keep the signer directory and CA private key on the signer. Give the worker account ownership of its key and mode `0600`. Terminals and the origin need no peer certificates.
+
+### Worker Startup and Verification
+
+From the checkout root on `alpha`, start the origin in its own terminal. The origin name must resolve on that host to the address it should bind.
+
+```bash
+source "$HOME/patchbay-chat/cluster.sh"
+build/chat/chat-origin "$origin_host:9100"
+```
+
+From the checkout root on each worker, set `node` to the local ID in the shared file. Give this initial deployment its own state directory on each host. Save that directory with the worker's data.
+
+```bash
+source "$HOME/patchbay-chat/cluster.sh"
+node=alpha  # use beta, gamma, or the local roster entry on the other hosts
+build/chat/chat-node "$chat_mode" "$node" initial \
+  "$HOME/patchbay-chat/state/$chat_mode" "$HOME/patchbay-chat/certs" \
+  "$origin_host:9100" "${members[@]}"
+```
+
+Once the workers report `READY`, verify a peer connection from `alpha` to `beta`. Repeat with each remote peer as the destination and present the certificate for the worker running the command. This test checks the destination name, the trusted CA and TLS 1.3. It does not exercise the Patchbay RPCs. [OpenSSL TLS client commands](https://docs.openssl.org/3.0/man1/openssl-s_client/)
+
+```bash
+certs="$HOME/patchbay-chat/certs"
+peer=beta-raft.chat.test
+getent ahostsv4 "$peer"
+timeout 5 openssl s_client -brief -connect "$peer:9120" -servername "$peer" \
+  -verify_hostname "$peer" -verify_return_error -CAfile "$certs/root.crt" \
+  -cert "$certs/alpha.crt" -key "$certs/alpha.key" -tls1_3 -alpn h2 </dev/null
+```
+
+Run these commands in separate terminals, then use `/sub Bob` in Alice's session and `/sub Alice` in Bob's and Carol's sessions. Check `/where` and send text in each direction. Alice publishes through `alpha` and views through `beta`. Bob and Carol view through `gamma`. The `alpha` log should show one `RELAY Alice gamma …` entry for the stream they share.
+
+```bash
+build/chat/chat alpha.chat.test:9100 alpha.chat.test:9110,beta.chat.test:9110 Alice alpha beta
+build/chat/chat alpha.chat.test:9100 beta.chat.test:9110,gamma.chat.test:9110 Bob beta gamma
+build/chat/chat alpha.chat.test:9100 gamma.chat.test:9110,beta.chat.test:9110 Carol gamma gamma
+```
+
+Choose `chat_mode=coordinator` on every host before bringing up a separate coordinator deployment with its own state. The demo CLI is for a fixed roster. Use the library's membership APIs for changes to an existing cluster and preserve the voter IDs assigned at bootstrap. [Patchbay cluster configuration](../../DEPLOYMENT.md#cluster-configuration)
+
+### Separate DMZs
+
+Use the same roster, certificates and startup commands. Publish each name on an approved private route between sites, for example `10.90.1.11` for both `alpha` names in DMZ A, `10.90.2.11` for `beta` in DMZ B, and `10.90.3.11` for `gamma` in DMZ C. A routed site-to-site VPN can provide these routes. Clients can use an approved VPN or a trusted terminal host with access to the demo network. Give every worker a route to the origin and every participating terminal a route to the origin and each eligible viewer worker. A permit for the initial ingress alone leaves the terminal unable to follow tickets to other workers.
+
+Apply the same three port rules across the DMZ and host firewalls. Restrict `9120/TCP` to configured peer addresses. Restrict `9100/TCP` and `9110/TCP` to the documented worker and trusted client flows over the private network. Where NAT is present, give each peer a distinct, stable reachable endpoint and keep the advertised chat port usable from the clients' network. If the site policy excludes shared trust for the demo operator commands, use separate chat deployments or an embedding application with authenticated ingress and authorization.
+
+Verify the TLS and chat steps from each participating DMZ before testing an outage. The approved route must support long-lived streams and deliver peer RPCs within the example's fixed 350 ms deadline. The origin on `alpha` is a single dependency. Losing its site stops publishing in this example even if two of the three workers still form a quorum. A test that isolates a worker's peer traffic while keeping the origin reachable can exercise source handoff. [Patchbay across DMZs](../../DEPLOYMENT.md#nodes-in-separate-dmzs)
 
 ## Source Files
 

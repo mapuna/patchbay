@@ -9,6 +9,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,6 +41,7 @@ struct InMemoryCore::State::Binding final : ClientSessionBinding {
           admission(std::move(destination)),
           node(std::move(serving_node)),
           incarnation(std::move(serving_incarnation)),
+          connection(identity),
           receiver(*admission, identity.session_id, identity.generation) {}
 
     ~Binding( ) override { close_session( ); }
@@ -51,15 +53,21 @@ struct InMemoryCore::State::Binding final : ClientSessionBinding {
 
     [[nodiscard]] SessionBindResult bind_session(
         const SessionAdmissionTicket& ticket) override {
-        const std::scoped_lock LOCK(state->mutex);
         if (ticket.cluster_id != state->options.cluster_id ||
             ticket.serving_node_id != node ||
             ticket.serving_incarnation != incarnation ||
+            ticket.connection != connection) {
+            return SessionBindResult::REJECTED;
+        }
+        const auto             KEY = reservation_key(ticket);
+        const std::shared_lock LOCK(state->mutex);
+        const std::scoped_lock SERIAL(
+            state->booking_stripe(connection.session_id));
+        if (closed.load(std::memory_order_relaxed) ||
             state->find_node(node, incarnation) == nullptr ||
             (bound_id.has_value( ) && *bound_id != ticket.reservation_id)) {
             return SessionBindResult::REJECTED;
         }
-        const auto KEY     = reservation_key(ticket);
         const auto CURRENT = state->authority.read_current(
             KEY.session_id, KEY.session_generation);
         if (!CURRENT.has_value( ) || CURRENT->key != KEY ||
@@ -73,12 +81,22 @@ struct InMemoryCore::State::Binding final : ClientSessionBinding {
     }
 
     void close_session( ) override {
-        const std::scoped_lock LOCK(state->mutex);
+        if (closed.load(std::memory_order_acquire)) {
+            return;
+        }
+        const std::shared_lock LOCK(state->mutex);
+        const std::scoped_lock SERIAL(
+            state->booking_stripe(connection.session_id));
+        if (closed.load(std::memory_order_relaxed)) {
+            return;
+        }
         receiver.close( );
         if (bound_id.has_value( )) {
+            const std::scoped_lock CONNECTIONS(state->connections_mutex);
             state->connections.erase(*bound_id);
             bound_id.reset( );
         }
+        closed.store(true, std::memory_order_release);
     }
 
     [[nodiscard]] SessionBindResult bind_current(
@@ -91,8 +109,13 @@ struct InMemoryCore::State::Binding final : ClientSessionBinding {
             .reply                     = SessionBookingReply{current.key,
                                          SessionReservationState::BOUND},
         };
-        const auto [position, inserted] = state->connections.try_emplace(
-            id, BoundConnection{.ticket = ticket, .desired = {}});
+        const bool INSERTED = [&] {
+            const std::scoped_lock CONNECTIONS(state->connections_mutex);
+            return state->connections
+                .try_emplace(id,
+                             BoundConnection{.ticket = ticket, .desired = {}})
+                .second;
+        }( );
         auto result = SessionBindResult::REJECTED;
         try {
             if (receiver.try_bind(current.key, current.key).has_value( )) {
@@ -103,7 +126,7 @@ struct InMemoryCore::State::Binding final : ClientSessionBinding {
             result = SessionBindResult::OUTCOME_UNKNOWN;
         }
         if (result == SessionBindResult::BOUND ||
-            (inserted && result == SessionBindResult::OUTCOME_UNKNOWN &&
+            (INSERTED && result == SessionBindResult::OUTCOME_UNKNOWN &&
              admission->inspect(current.key) ==
                  SessionBookingResult{SessionReservationState::BOUND})) {
             bound_id = std::move(id);
@@ -111,8 +134,9 @@ struct InMemoryCore::State::Binding final : ClientSessionBinding {
                 current.key, current.revision, OBSERVATION));
             return result;
         }
-        if (inserted) {
-            state->connections.erase(position);
+        if (INSERTED) {
+            const std::scoped_lock CONNECTIONS(state->connections_mutex);
+            state->connections.erase(id);
         }
         return result;
     }
@@ -121,8 +145,10 @@ struct InMemoryCore::State::Binding final : ClientSessionBinding {
     std::shared_ptr<SessionAdmission> admission;
     NodeId                            node;
     NodeIncarnation                   incarnation;
+    ClientSessionIdentity             connection;
     SessionIngressReceiver            receiver;
     std::optional<std::string>        bound_id;
+    std::atomic<bool>                 closed{false};
 };
 
 struct InMemoryCore::State::AdmissionService final : ClientSessionAdmission {
@@ -138,21 +164,24 @@ struct InMemoryCore::State::AdmissionService final : ClientSessionAdmission {
             request.connection.session_id.value.empty( )) {
             return SessionReserveFailure::INVALID_REQUEST;
         }
-        const std::scoped_lock LOCK(state->mutex);
+        const std::shared_lock LOCK(state->mutex);
         if (state->find_node(node, incarnation) == nullptr) {
             return SessionReserveFailure::AUTHORITY_UNAVAILABLE;
         }
-        const auto POSITION =
-            state->requests
+        auto& saved = [&]( ) -> Request& {
+            const std::scoped_lock REQUESTS(state->requests_mutex);
+            return state->requests
                 .try_emplace(request.request_id,
                              Request{.connection     = request.connection,
                                      .eligible_nodes = request.eligible_nodes})
-                .first;
-        auto& saved = POSITION->second;
+                .first->second;
+        }( );
         if (saved.connection != request.connection ||
             saved.eligible_nodes != request.eligible_nodes) {
             return SessionReserveFailure::INVALID_REQUEST;
         }
+        const std::scoped_lock SERIAL(
+            state->booking_stripe(request.connection.session_id));
         if (saved.exhausted) {
             return SessionReserveFailure::NO_CAPACITY;
         }
@@ -164,12 +193,19 @@ struct InMemoryCore::State::AdmissionService final : ClientSessionAdmission {
 
     [[nodiscard]] std::unique_ptr<ClientSessionBinding> prepare_connection(
         const ClientSessionIdentity& connection) override {
-        const std::scoped_lock LOCK(state->mutex);
-        const auto*            member = state->find_node(node, incarnation);
-        if (member == nullptr || connection.session_id.value.empty( )) {
+        if (connection.session_id.value.empty( )) {
             return { };
         }
-        return std::make_unique<Binding>(state, member->admission, node,
+        std::shared_ptr<SessionAdmission> destination;
+        {
+            const std::shared_lock LOCK(state->mutex);
+            const auto*            member = state->find_node(node, incarnation);
+            if (member == nullptr) {
+                return { };
+            }
+            destination = member->admission;
+        }
+        return std::make_unique<Binding>(state, std::move(destination), node,
                                          incarnation, connection);
     }
 
@@ -297,6 +333,11 @@ struct InMemoryCore::State::AdmissionService final : ClientSessionAdmission {
     [[nodiscard]] SessionReserveResult place_request(Request& saved) {
         const auto CURRENT = state->authority.read_current(
             saved.connection.session_id, saved.connection.generation);
+        if (!CURRENT.has_value( ) && state->members.size( ) == 1) {
+            // the state gate keeps this worker current while the destination
+            // checks capacity and reserves the slot.
+            return reserve_on_only_member(saved);
+        }
         if (CURRENT.has_value( ) &&
             CURRENT->result ==
                 SessionBookingResult{SessionReservationState::PENDING}) {
@@ -331,13 +372,65 @@ struct InMemoryCore::State::AdmissionService final : ClientSessionAdmission {
         return save_result(saved, result);
     }
 
+    [[nodiscard]] SessionReserveResult reserve_on_only_member(Request& saved) {
+        const auto& [id, member] = *state->members.begin( );
+        if (member.draining || !saved.allows(id) ||
+            !member.admission->load( ).has_room(
+                member.registration.session_limit)) {
+            saved.exhausted = true;
+            return SessionReserveFailure::NO_CAPACITY;
+        }
+        auto reservation = allocate_reservation_id( );
+        if (!reservation.has_value( )) {
+            return SessionReserveFailure::OUTCOME_UNKNOWN;
+        }
+        const SessionReservationKey KEY{
+            .session_id          = saved.connection.session_id,
+            .session_generation  = saved.connection.generation,
+            .serving_node_id     = id,
+            .serving_incarnation = member.registration.incarnation,
+            .reservation_id      = std::move(*reservation),
+        };
+        if (state->authority.commit_booking(KEY, std::nullopt) !=
+            SessionBookingCommit::COMMITTED) {
+            return SessionReserveFailure::OUTCOME_UNKNOWN;
+        }
+        try {
+            const auto DECISION = member.admission->reserve(KEY);
+            const auto UPDATE   = state->authority.submit_reply(
+                KEY, 0,
+                {.authenticated_node_id     = id,
+                   .authenticated_incarnation = KEY.serving_incarnation,
+                   .reply = SessionBookingReply{KEY, DECISION}});
+            if (UPDATE == SessionBookingUpdate::RECORDED &&
+                DECISION ==
+                    SessionBookingResult{SessionReservationRefusal::FULL}) {
+                saved.exhausted = true;
+                return SessionReserveFailure::NO_CAPACITY;
+            }
+            if (UPDATE == SessionBookingUpdate::RECORDED &&
+                DECISION ==
+                    SessionBookingResult{SessionReservationState::PENDING}) {
+                saved.ticket = admission_ticket(KEY, state->options.cluster_id);
+                return *saved.ticket;
+            }
+        } catch (...) {
+            // a committed key must be reconciled on the next request.
+            return SessionReserveFailure::OUTCOME_UNKNOWN;
+        }
+        return SessionReserveFailure::OUTCOME_UNKNOWN;
+    }
+
     [[nodiscard]] std::optional<SessionReservationId>
     allocate_reservation_id( ) {
-        if (state->last_reservation_id == MAX_REVISION) {
-            return std::nullopt;
+        auto last = state->last_reservation_id.load(std::memory_order_relaxed);
+        while (last != MAX_REVISION) {
+            if (state->last_reservation_id.compare_exchange_weak(
+                    last, last + 1, std::memory_order_relaxed)) {
+                return SessionReservationId{.value = std::to_string(last + 1)};
+            }
         }
-        return SessionReservationId{
-            .value = std::to_string(++state->last_reservation_id)};
+        return std::nullopt;
     }
 
     [[nodiscard]] bool retry_previous_node(
@@ -459,7 +552,7 @@ struct InMemoryCore::State::AdmissionService final : ClientSessionAdmission {
 
 std::unique_ptr<ClientSessionAdmission> InMemoryCore::client_admission(
     const NodeId& node, const NodeIncarnation& incarnation) {
-    const std::scoped_lock LOCK(state->mutex);
+    const std::shared_lock LOCK(state->mutex);
     if (state->find_node(node, incarnation) == nullptr) {
         return { };
     }

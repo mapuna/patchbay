@@ -69,8 +69,9 @@ public:
         return membership.find(node);
     }
 
-    [[nodiscard]] std::vector<SessionBookingCandidate> session_candidates( );
-    [[nodiscard]] std::vector<NodeId>                  active_workers( ) const;
+    [[nodiscard]] std::vector<SessionBookingCandidate> session_candidates(
+        std::optional<std::span<const NodeId>> eligible = std::nullopt);
+    [[nodiscard]] std::vector<NodeId> active_workers( ) const;
 
     [[nodiscard]] std::optional<SessionBookingReserveEndpoint> booking_endpoint(
         const SessionReservationKey& key);

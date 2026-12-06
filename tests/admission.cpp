@@ -1,7 +1,7 @@
 /*
  * verify public admission against delayed upstream evidence, removal during
- * acquisition, cross-cluster tickets, and a cancel racing client bind. use
- * host-owned stand-ins to check library state without external effects.
+ * acquisition, cross-cluster tickets, and races for admission capacity,
+ * bind, and close. use host-owned stand-ins to check library state.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -226,6 +226,50 @@ void check_cancel_racing_bind( ) {
     check(LOAD.active_sessions == 0 && LOAD.pending_reservations == 0);
 }
 
+void check_reservations_racing_for_capacity( ) {
+    constexpr std::size_t CLIENTS = 8;
+    InMemoryCore          core({.cluster_id = "capacity"});
+    join(core, "capacity");
+    auto           service = core.client_admission(NODE, INCARNATION);
+    std::barrier<> start(CLIENTS);
+    std::array<std::future<SessionReserveResult>, CLIENTS> requests;
+    for (std::size_t client = 0; client < requests.size( ); ++client) {
+        requests.at(client) = std::async(std::launch::async, [&, client] {
+            auto id = "client-" + std::to_string(client);
+            start.arrive_and_wait( );
+            return service->reserve_session(
+                {.request_id = id,
+                 .connection = {.session_id = {.value = std::move(id)},
+                                .generation = {.value = 1}}});
+        });
+    }
+
+    std::optional<SessionAdmissionTicket> winner;
+    for (auto& request : requests) {
+        const auto RESULT = request.get( );
+        if (const auto* ticket = std::get_if<SessionAdmissionTicket>(&RESULT)) {
+            check(!winner.has_value( ));
+            winner = *ticket;
+        } else {
+            const auto* failure = std::get_if<SessionReserveFailure>(&RESULT);
+            check(failure != nullptr &&
+                  *failure == SessionReserveFailure::NO_CAPACITY);
+        }
+    }
+
+    const auto TICKET   = require_value(std::move(winner));
+    const auto RESERVED = require_value(core.read_node(NODE, INCARNATION));
+    check(RESERVED.active_sessions == 0 && RESERVED.pending_reservations == 1);
+    auto binding = service->prepare_connection(TICKET.connection);
+    check(binding && binding->bind_session(TICKET) == SessionBindResult::BOUND);
+    auto close =
+        std::async(std::launch::async, [&] { binding->close_session( ); });
+    binding->close_session( );
+    close.get( );
+    const auto RELEASED = require_value(core.read_node(NODE, INCARNATION));
+    check(RELEASED.active_sessions == 0 && RELEASED.pending_reservations == 0);
+}
+
 }  // namespace
 
 int main( ) {
@@ -233,4 +277,5 @@ int main( ) {
     check_inflight_removal( );
     check_ticket_scope_and_cancel( );
     check_cancel_racing_bind( );
+    check_reservations_racing_for_capacity( );
 }

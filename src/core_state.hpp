@@ -10,8 +10,11 @@
 #ifndef PATCHBAY_CORE_STATE_HPP
 #define PATCHBAY_CORE_STATE_HPP
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -19,6 +22,7 @@
 #include <optional>
 #include <patchbay/core.hpp>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +33,43 @@
 #include "session_ticket.hpp"
 
 namespace patchbay {
+
+/* give a pending membership or subscription writer an admission boundary. */
+class CoreStateGate {
+public:
+    void lock( ) {
+        writers.fetch_add(1, std::memory_order_acq_rel);
+        try {
+            gate.lock( );
+        } catch (...) {
+            writer_finished( );
+            throw;
+        }
+    }
+    void unlock( ) {
+        gate.unlock( );
+        writer_finished( );
+    }
+    void lock_shared( ) {
+        auto pending = writers.load(std::memory_order_acquire);
+        while (pending != 0) {
+            writers.wait(pending, std::memory_order_acquire);
+            pending = writers.load(std::memory_order_acquire);
+        }
+        gate.lock_shared( );
+    }
+    void unlock_shared( ) { gate.unlock_shared( ); }
+
+private:
+    void writer_finished( ) {
+        if (writers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            writers.notify_all( );
+        }
+    }
+
+    std::shared_mutex     gate;
+    std::atomic<unsigned> writers{0};
+};
 
 struct InMemoryCore::State {
     struct Member {
@@ -141,7 +182,20 @@ struct InMemoryCore::State {
     static constexpr auto MAX_REVISION =
         (std::numeric_limits<std::uint64_t>::max)( );
 
-    std::mutex               mutex;
+    [[nodiscard]] std::mutex& booking_stripe(const SessionId& session) {
+        return booking_stripes.at(std::hash<std::string>{ }(session.value) %
+                                  booking_stripes.size( ));
+    }
+
+    static constexpr std::size_t BOOKING_STRIPES = 64;
+    // lock the state gate before a session stripe or a table mutex.
+    // release the request table mutex before acquiring a session stripe.
+    // exclusive holders can access the tables directly.
+    CoreStateGate                           mutex;
+    std::mutex                              requests_mutex;
+    std::mutex                              connections_mutex;
+    std::array<std::mutex, BOOKING_STRIPES> booking_stripes;
+
     CoreOptions              options;
     std::map<NodeId, Member> members;
     std::map<std::pair<NodeId, std::string>, std::shared_ptr<SessionAdmission>>
@@ -152,7 +206,7 @@ struct InMemoryCore::State {
     LocalSessionBookingAuthority           authority;
     std::map<std::string, Request>         requests;
     std::map<std::string, BoundConnection> connections;
-    std::uint64_t                          last_reservation_id = 0;
+    std::atomic<std::uint64_t>             last_reservation_id{0};
 };
 
 [[nodiscard]] inline CoreUpdate core_update(CoreStatus    status,

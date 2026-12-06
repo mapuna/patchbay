@@ -15,6 +15,7 @@
 #include <mutex>
 #include <patchbay/cluster.hpp>
 #include <set>
+#include <shared_mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -167,6 +168,13 @@ private:
 }  // namespace
 
 struct ClusterCore::State {
+    struct RelayLifetime {
+        explicit RelayLifetime(State* owner) : current(owner) {}
+
+        mutable std::shared_mutex mutex;
+        State*                    current;
+    };
+
     State(const ClusterOptions& options, const ClusterTls& tls,
           ClusterRelayHost operations)
         : local(options.local),
@@ -193,7 +201,8 @@ struct ClusterCore::State {
                      const std::stop_token& stop) {
                   return raft.control( ).relay(key, sink, stop);
               },
-              options.relay_queue_chunks) {
+              options.relay_queue_chunks),
+          relay_lifetime(std::make_shared<RelayLifetime>(this)) {
         for (const auto& endpoint : options.endpoints) {
             if (endpoint.voter_incarnation &&
                 raft.control( ).apply_voter(
@@ -219,6 +228,18 @@ struct ClusterCore::State {
                 timer.wait_for(lock, stop, delay, [] { return false; });
             }
         });
+    }
+
+    State(const State&)            = delete;
+    State& operator=(const State&) = delete;
+    State(State&&)                 = delete;
+    State& operator=(State&&)      = delete;
+
+    ~State( ) {
+        // stop later relay reads and let in-flight checks leave before
+        // teardown.
+        const std::unique_lock LOCK(relay_lifetime->mutex);
+        relay_lifetime->current = nullptr;
     }
 
     [[nodiscard]] std::optional<PeerWorker> worker(
@@ -370,6 +391,7 @@ struct ClusterCore::State {
     std::set<SourceId>                        dispatching;
     PeerRaftNode                              raft;
     PeerRelayPool                             feeds;
+    std::shared_ptr<RelayLifetime>            relay_lifetime;
     std::jthread                              membership_poll;
 };
 
@@ -712,6 +734,9 @@ CoreUpdate ClusterCore::record_observation(
 CoreUpdate ClusterCore::set_subscriptions(
     const SessionAdmissionTicket& ticket, std::uint64_t expected_revision,
     std::span<const SubscriptionTarget> desired) {
+    if (!state->bound(ticket)) {
+        return { };
+    }
     std::set<SubscriptionTarget> next;
     for (const auto& target : desired) {
         if (target.source_id.value.empty( ) ||
@@ -821,9 +846,12 @@ std::unique_ptr<ClusterRelaySubscription> ClusterCore::subscribe_relay(
         return nullptr;
     }
     return std::make_unique<ReceivingRelay>(
-        std::move(subscription), [this, ticket, target, stream = KEY.stream] {
-            return state->subscribed(ticket, target) &&
-                   state->route(target).stream == stream;
+        std::move(subscription), [lifetime = state->relay_lifetime, ticket,
+                                  target, stream = KEY.stream] {
+            const std::shared_lock LOCK(lifetime->mutex);
+            auto* const            CURRENT = lifetime->current;
+            return CURRENT != nullptr && CURRENT->subscribed(ticket, target) &&
+                   CURRENT->route(target).stream == stream;
         });
 }
 

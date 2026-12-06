@@ -2,7 +2,7 @@
 
 Patchbay requires CMake 3.20 or newer and a C++20 compiler and standard library. The default core build needs only the platform toolchain. [CMake downloads](https://cmake.org/download/)
 
-The 0.1.0 release targets Linux. The Windows and macOS toolchain notes cover future release qualification.
+Patchbay 0.2.0 targets Linux. The Windows and macOS toolchain notes cover future release qualification.
 
 | Platform | Tools to Install | Verification |
 | --- | --- | --- |

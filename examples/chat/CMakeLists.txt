@@ -8,9 +8,9 @@ Copyright: Anupam Gupta <mapuna@gmail.com>
 ]]
 
 cmake_minimum_required(VERSION 3.20)
-project(patchbay_chat LANGUAGES CXX)
+project(patchbay_chat VERSION 0.2.0 LANGUAGES CXX)
 
-find_package(patchbay 0.1.0 EXACT CONFIG REQUIRED COMPONENTS cluster)
+find_package(patchbay "${PROJECT_VERSION}" EXACT CONFIG REQUIRED COMPONENTS cluster)
 
 add_executable(chat-origin chat_origin.cpp)
 add_executable(chat-node chat_node.cpp)
