@@ -2,7 +2,7 @@
 
 Patchbay helps a C++20 application distribute live streams across workers. It decides which worker reads an upstream source, which worker serves a client or sink, and how to get each subscribed stream to that worker. You keep your application's protocols, authentication, source credentials, and processing code.
 
-## Why Place Sources and Sessions Separately
+## Independent Source and Session Placement
 
 Suppose a video service reads one camera. Sending every viewer to the camera's worker concentrates viewer traffic there. Opening another camera connection on every serving worker uses more of the camera's connection capacity. Patchbay places the read on one worker and lets other workers serve the viewers from shared relays. The same arrangement works for an inference stream, a live sensor feed, or text, using the host's own protocols.
 
@@ -20,7 +20,7 @@ flowchart LR
 
 The arrows show video flow. Worker A opens the camera connection. Workers B and C each receive one copy of the same authorized representation and deliver it to their own viewers. A worker can own a different source while it serves viewers for this one.
 
-### What Relay Sharing Saves
+### Relay Copy Counts
 
 _For one camera with viewers spread across the same two receiving workers, the bars count a separate inter-worker copy per viewer. The line counts one shared copy per receiving worker. At 16 viewers, the counts are 16 and 2. Each viewer still gets its own delivery stream._
 
@@ -51,7 +51,7 @@ Serving workers can join independently of each shard's voting membership. A repl
 
 Patchbay keeps one current authority grant per source. An isolated worker can still hold a physical upstream connection. Patchbay needs the host adapter's evidence that the previous attempt is inactive before normal reassignment can proceed. Relay delivery is live. The host implements replay or durable message retention if its application needs them.
 
-## Getting Started
+## Host Integration
 
 1. Link `patchbay::patchbay` for the in-memory core, or enable and install `patchbay::cluster` for multiple nodes. [Build and installation](#build-and-installation)
 2. Give sources stable IDs and nonsecret catalog references. Implement the acquisition adapter with your existing protocol client and report the observed state of each open or retirement attempt.
@@ -60,7 +60,7 @@ Patchbay keeps one current authority grant per source. An isolated worker can st
 
 The standalone chat is a working host built against the installed package. It shows separate publisher and viewer placement, shared relays, reconnects, and source handoff in both cluster modes. [Chat example](examples/chat/README.md) · [Linux deployment](DEPLOYMENT.md)
 
-### A Viewer Joins
+### Viewer Admission
 
 Alice connects to the host's ingress, which books a slot on worker B. Worker A already owns the camera. The authority in the diagram is a role inside the Patchbay cluster. The host handles authentication, the redirect, and video delivery.
 
@@ -92,7 +92,7 @@ sequenceDiagram
 
 A ticket holds a slot at the chosen worker. The host still decides which sources and representations Alice may receive.
 
-### First Admission
+### In-Memory Admission Example
 
 This is the in-memory admission sequence for an authenticated session that the host has already accepted. In the cluster version the host presents the same ticket to the selected worker's admission interface. Keep the binding alive for the duration of the connection or sink job.
 
@@ -246,11 +246,11 @@ After B binds Alice and Bob, B supplies each session's authorized targets throug
 
 `read_source_directory()` returns current source records and a cursor per shard. Pass that cursor back to collect changed records, including tombstones. Each shard is read independently. A retryable source mutation may return `OUTCOME_UNKNOWN` if the runtime cannot confirm the decision. Reissue the same request ID, revision, and arguments to recover the result. The host owns callbacks and closes admission, binding, and relay handles before destroying the runtime.
 
-### Recovering a Failed Worker
+### Failed Worker Recovery
 
 Once the host has confirmed that the old process stopped, call `retire_failed_worker()` on the shard-zero leader with its stable node ID, exact old worker incarnation, and a nonsecret reference to the evidence. A replacement process can then join with a fresh worker incarnation. The authority remembers retired incarnations across restart. If Alice's serving process crashed, reconnect her under a new session generation. If the failed worker owned a camera, reconcile its original attempt through the host adapter and record confirmed inactivity before moving its assignment. Process exit alone leaves the state at the origin unknown.
 
-### Replacing a Voter
+### Voter Replacement
 
 List spare replica identities in the initial shard map with `ClusterVoter::standby = true`. Start the selected spare with its own persistent data before running `add_voter()` on the shard leader. NuRaft catches it up as a nonvoting member, then commits its promotion. Use `read_local_authority()` on the quorum-confirmed leader to observe the committed configuration. Retry `BUSY` while a change is in progress. After the spare is voting, call `remove_voter()` for the old member. If the old member is the leader, call `transfer_leadership()` first and wait for the successor to report the current authority. Serialize maintenance for a shard. Each standby identity is provisioned once and remains bound to its own durable history. An exhausted standby list requires a new deployment plan.
 
