@@ -6,7 +6,7 @@ Each user publishes a named text source and opens a separate viewer connection. 
 
 ## Build
 
-Build and install Patchbay 0.2.0 with its cluster component. Configure the chat separately against that install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
+Build and install Patchbay 0.2.1 with its cluster component. Configure the chat separately against that install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
 
 ```sh
 cmake -S . -B build/patchbay \

@@ -2,9 +2,30 @@
 
 Patchbay helps a C++20 application distribute live streams across workers. It decides which worker reads an upstream source, which worker serves a client or sink, and how to get each subscribed stream to that worker. You keep your application's protocols, authentication, source credentials, and processing code.
 
+## Use Cases
+
+You can use source placement when workers need to divide responsibility for upstream reads or reconcile an open during handoff. You can use session admission on its own when each connection or host-started job needs a capacity slot on an eligible worker. When those sessions subscribe to live data from other workers, compatible subscriptions on the same receiving worker can share a relay.
+
+| Application | Source | Client Session or Sink |
+| --- | --- | --- |
+| Live audio and video | Camera, microphone, screen share, broadcast input | Call participant, viewer, recorder, rebroadcast output |
+| Industrial and building telemetry | Equipment gateway, temperature sensor, energy meter | Operator dashboard, alarm evaluator, historian writer |
+| Fleet and logistics tracking | Vehicle location feed, shipment scan feed | Dispatch console, geofence monitor, reporting job |
+| Scientific instruments and field monitoring | Weather station, telescope, data acquisition device | Live plot, instrument console, recording job |
+| Observability | Log tail, metrics stream, trace export | Live console, alert processor, archive writer |
+| AI inference and processing | Token or result stream from one inference request | Browser, tool client, downstream processing stage |
+| Job and build monitoring | Build log, test runner output, simulation progress | Terminal, status page, log recorder |
+| Chat and collaboration | Publisher feed, document presence or cursor updates | Participants, live preview, moderation console |
+| Games and interactive simulations | Match events, simulation state, spectator feed | Spectator connection, broadcast overlay, replay recorder |
+| Live market and sports data | Quote feed, score feed, play-by-play events | Live board, subscriber connection, historical capture |
+| Live data integration | Database change feed, broker subscription, application event stream | Cache updater, search indexer, live dashboard |
+| Notification and live API delivery | Application events, status updates, public alerts | WebSocket or SSE client, outbound delivery job |
+
+A source ID identifies one logical upstream read. For example, two independent inference requests can use the same endpoint and have different source IDs. A session identifies work the host places as a unit. A CSV recorder can hold a session slot without accepting a client connection. The host decides who can subscribe and which outputs can share bytes. The cluster runtime forwards live payloads. Use host-managed storage and checkpoints when a recorder or downstream consumer needs retention, replay, or delivery guarantees across reconnects.
+
 ## Independent Source and Session Placement
 
-Suppose a video service reads one camera. Sending every viewer to the camera's worker concentrates viewer traffic there. Opening another camera connection on every serving worker uses more of the camera's connection capacity. Patchbay places the read on one worker and lets other workers serve the viewers from shared relays. The same arrangement works for an inference stream, a live sensor feed, or text, using the host's own protocols.
+Suppose a video service reads one camera. Sending every viewer to the camera's worker concentrates viewer traffic there. Opening another camera connection on every serving worker uses more of the camera's connection capacity. Patchbay places the read on one worker and lets other workers serve the viewers from shared relays.
 
 ```mermaid
 flowchart LR
@@ -45,7 +66,7 @@ A load balancer can spread connections, a broker can fan out messages, and a con
 | Where to serve a client or sink | Applies eligibility and capacity, reserves a destination slot, and binds it once for that session generation. | Authenticates the client, directs or proxies it to the destination, and runs the socket or job. |
 | How to forward a stream | Resolves local and remote routes. Compatible viewers on one worker can share one peer relay with bounded subscriber queues. | Authorizes each source and representation, supplies the payload reader, and sends the authorized output to the client. |
 
-Start with the in-memory core to integrate these lifecycles in one process. The Linux cluster component adds mutual TLS, gRPC control and relays, and replicated authority using NuRaft and SQLite. Coordinator mode uses one Raft group. Peer mode maps source and session keys to configured home shards, each with its own replicated authority. Both modes balance source counts and session counts. Bandwidth, transcoding cost, and client egress are outside the 0.2.0 placement policy.
+Start with the in-memory core to integrate these lifecycles in one process. The Linux cluster component adds mutual TLS, gRPC control and relays, and replicated authority using NuRaft and SQLite. Coordinator mode uses one Raft group. Peer mode maps source and session keys to configured home shards, each with its own replicated authority. Both modes balance source counts and session counts. Bandwidth, transcoding cost, and client egress are outside the 0.2.1 placement policy.
 
 Serving workers can join independently of each shard's voting membership. A replica may vote from bootstrap or through a committed membership change. This lets deployments add serving capacity while keeping the same quorum size.
 
@@ -58,7 +79,10 @@ Patchbay keeps one current authority grant per source. An isolated worker can st
 3. At ingress, authenticate the client and request admission with its session ID, generation, and eligible workers. Present the ticket at the selected worker and retain the binding for the life of the socket or job.
 4. Supply the complete set of authorized subscriptions. For each target, use a local reader or the current peer relay and keep the resulting handle while the subscription is active.
 
-The standalone chat is a working host built against the installed package. It shows separate publisher and viewer placement, shared relays, reconnects, and source handoff in both cluster modes. [Chat example](examples/chat/README.md) · [Linux deployment](DEPLOYMENT.md)
+### Standalone Examples
+
+- The sensor telemetry example assigns a temperature reader to one logical worker and runs a dashboard and CSV recorder on another. Run it in one process with the installed in-memory core. [Telemetry example](examples/telemetry/README.md)
+- The text chat uses the installed cluster package to show separate publisher and viewer placement, shared relays, reconnects, and source handoff in both cluster modes. [Chat example](examples/chat/README.md) · [Linux deployment](DEPLOYMENT.md)
 
 ### Viewer Admission
 
@@ -212,7 +236,7 @@ Follow the Linux setup and install commands. [Build Dependencies](DEPENDENCIES.m
 Set `CMAKE_PREFIX_PATH` to the resulting install directory when configuring the host. The CMake target `patchbay::patchbay` links the static library, supplies the public include directory, and requires C++20 for code that uses it.
 
 ```cmake
-find_package(patchbay 0.2.0 EXACT CONFIG REQUIRED)
+find_package(patchbay 0.2.1 EXACT CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE patchbay::patchbay)
 ```
 
@@ -229,10 +253,10 @@ cmake --build build/probe-native --config Release
 
 Set `PATCHBAY_BUILD_PEER_RAFT=ON` to build and install the networked library. Hosts can use it through `<patchbay/cluster.hpp>` and select either startup mode through `ClusterOptions::local.mode`. The default build provides `patchbay::patchbay` and the in-memory API.
 
-Patchbay 0.2.0 targets Linux. Windows and macOS are deferred to a later release.
+Patchbay 0.2.1 targets Linux. Windows and macOS are deferred to a later release.
 
 ```cmake
-find_package(patchbay 0.2.0 EXACT CONFIG REQUIRED COMPONENTS cluster)
+find_package(patchbay 0.2.1 EXACT CONFIG REQUIRED COMPONENTS cluster)
 target_link_libraries(my_app PRIVATE patchbay::cluster)
 ```
 
@@ -275,10 +299,37 @@ The probes sometimes segfaulted at exit or aborted with `double free or corrupti
 
 Each run builds the probes and generates fresh credentials in a temporary directory, then removes the test containers and network before returning the result. The default test image is Ubuntu 24.04. Set `PATCHBAY_TEST_IMAGE` to a compatible image with the probes' and OpenSSL's runtime libraries when using a different SDK or dynamically linked system packages. Use `--openssl` to select a particular OpenSSL 3 executable.
 
+## Roadmap
+
+### Peer-to-Peer Operation
+
+In 0.2.1, any eligible ingress peer can propose a placement. A Raft group commits decisions for each home shard, and the serving worker pulls a remote stream directly from its owner. Each deployment supplies the endpoint roster and shard map at bootstrap. Worker membership is recorded in shard zero, and voter replacement uses identities provisioned in the initial configuration.
+
+The next step is a peer network that can grow and change while it runs. The roadmap assumes a permissioned cluster, where an operator controls which identities can join and which can vote. An enrolled peer should be able to start with credentials and a short list of seed addresses, learn the cluster's current configuration, and exchange traffic directly with other peers after discovery.
+
+1. **Peer Discovery and Enrollment.** Plan to let an enrolled worker join through any reachable seed and learn the current peer addresses and roles from replicated cluster metadata. Address changes will retain the worker's stable identity. Peer reports can help locate a node or suspect a failure. Committed membership will determine placement eligibility and voting rights.
+2. **Online Shard Membership.** Plan to let operators add replicas from the enrolled roster and move a shard's replicas across hosts while it serves requests. A new replica will catch up before promotion. Keep worker enrollment separate from voter promotion, and qualify the changes under worker churn and loss of a seed or voter.
+3. **Shard Redistribution.** Once replica changes are reliable, plan to move key ranges between shards. A quorum-approved cutover will give the new shard authority and fence writes through stale routes. Transfer source grants, unresolved attempts, reservations, retry outcomes, and tombstones with the keys. Plan to distribute worker membership records as well, so a change to one worker need only reach the quorum responsible for that record. Source takeover will still require evidence that the prior upstream attempt is inactive.
+4. **Peer Connectivity Across Networks.** Qualify dynamic membership on routed Linux networks first. For peers behind network address translation or restricted links, consider connection establishment and an authenticated relay fallback in a later stage. Keep direct delivery when peers can reach each other, and preserve authorization for the exact stream and representation on fallback routes.
+
+### Language Bindings
+
+The installed API is C++. The proposed bindings will share a versioned C application binary interface (ABI) over the same engine. The C interface will use opaque handles for the core, sessions, and subscriptions, with explicit close and release operations, status codes, and a documented ownership rule for buffers. It will preserve outcomes such as `OUTCOME_UNKNOWN`, so a wrapper can retry the original request with the same ID and arguments. C++ exceptions and errors from host callbacks will be translated at the language boundary.
+
+| Language | Proposed Binding |
+| --- | --- |
+| Python | Start with the telemetry example using `ctypes` to call the C library. Expose context managers for handles and return readings through a Python iterator. [Python ctypes documentation](https://docs.python.org/3/library/ctypes.html) |
+| Rust | Expose a safe crate backed by C ABI calls, with owned handles that release native resources on `Drop` and typed results for admission and reads. [Rust foreign function interface](https://doc.rust-lang.org/stable/nomicon/ffi.html) |
+| Java | Use the Foreign Function and Memory API on Java 22 or later. Wrap native handles in `AutoCloseable` classes and use bounded reads for stream data. [Java foreign function and memory API](https://docs.oracle.com/en/java/javase/22/docs/api/java.base/java/lang/foreign/package-summary.html) |
+
+The first milestone will use the telemetry example to exercise host-reported source observations, admission, and subscriptions in memory. Cluster bindings will follow with host authorization, source callbacks, and relay reads that support cancellation. The callback contract will specify thread use and when a wrapper can release its callback context. Test the bindings by running hosts written in different languages in the same Linux cluster and checking ticket retries, shared relays, and shutdown while a read is in progress.
+
 ## Versioning
 
 Patchbay uses `X.Y.Z`. Increment `X` for major refactors or changes to the library's design paradigm, `Y` for substantial feature enhancements within the existing design, and `Z` for hotfixes. Reset the lower components when a higher component advances.
 
+**0.2.1** adds the standalone telemetry example and documents use cases and the roadmap for peer-to-peer operation and language bindings.
+
 **0.2.0** adds concurrent in-memory admission and filters eligible workers before querying peer load. **0.1.0** is the baseline before those performance changes. [Benchmark results](BENCHMARKS.md)
 
-Update the library's CMake version, the standalone chat's project version, and the transport-probe manifest together for each release.
+Update the library's CMake version, the standalone examples' package requirements, and the transport-probe manifest together for each release.

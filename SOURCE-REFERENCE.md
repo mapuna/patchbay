@@ -200,3 +200,4 @@ Suppose node A reads `camera-7` under ownership generation 4. Its authorized att
 | [tests/transport/test_tls_material.hpp](tests/transport/test_tls_material.hpp) | Initializes OpenSSL when linked through gRPC and reads the disposable PEM files used by the probes. |
 | [tests/transport/vcpkg.json](tests/transport/vcpkg.json) | Declares the probe dependencies for a build that uses vcpkg manifest mode. |
 | [examples/chat](examples/chat/README.md) | Builds the standalone text chat against the installed cluster package and exercises placement, subscription delivery, and recovery in both modes. |
+| [examples/telemetry](examples/telemetry/README.md) | Builds the standalone sensor example against the installed in-memory core and shows how a terminal dashboard and a CSV recorder share one remote relay demand. |
