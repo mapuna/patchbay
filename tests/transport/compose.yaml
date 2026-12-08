@@ -71,6 +71,13 @@ services:
     <<: *raft
     command: [/peer-raft-probe, raft-delta, /credentials/root.crt, /credentials/raft-delta]
 
+  raft-enrolled:
+    <<: *raft
+    networks:
+      probe:
+        aliases: [raft-enrolled-alt]
+    command: [/peer-raft-probe, enrolled-worker, /credentials/root.crt, /credentials/raft-enrolled]
+
   probe-server:
     <<: *probe
     command: [/probe, serve, "0.0.0.0:50051", /credentials/root.crt, /credentials/server, "1.3"]
@@ -127,6 +134,7 @@ services:
         aliases: [peer-alpha, raft-ingress, raft-restart]
     environment:
       PATCHBAY_RUN_RAFT: "${PATCHBAY_RUN_RAFT:-no}"
+    tmpfs: ["/raft:mode=1777"]
     depends_on:
       probe-server:
         condition: service_healthy
@@ -189,6 +197,7 @@ services:
         if [ "$$PATCHBAY_RUN_RAFT" = yes ]; then
           /peer-raft-probe worker-exit /credentials/root.crt /credentials/raft-restart
           /peer-raft-probe raft-ingress /credentials/root.crt /credentials/raft-ingress
+          /peer-raft-probe enrollment-driver /credentials/root.crt /credentials/raft-ingress
         fi
 
 networks:

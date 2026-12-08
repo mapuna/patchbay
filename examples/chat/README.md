@@ -4,9 +4,11 @@ Each user publishes a named text source and opens a separate viewer connection. 
 
 `chat-origin` accepts publisher connections and records the opening and retirement of each worker’s upstream attempt. `chat-node` embeds the installed Patchbay library and drives source placement, viewer admission, local delivery and peer relay. `chat` is an interactive line-oriented terminal client. The example uses a public text catalog and a trusted demo network for application commands. The Patchbay connections between workers use mutual TLS. Text messages are live and ephemeral. Each worker offers 64 viewer slots, each viewer can follow up to 16 sources, and a message can contain up to 1,000 bytes of text.
 
+Follow Alice's text from the origin to `alpha`, then across the relay to the viewers on `gamma`. The publisher name is the source ID in this example. Each viewer has a session generation and a capacity slot on its serving worker. [Source Ownership](../../GUIDE.md#source-ownership) · [Placement and Admission](../../GUIDE.md#placement-and-admission) · [Subscriptions and Relays](../../GUIDE.md#subscriptions-and-relays)
+
 ## Build
 
-Build and install Patchbay 0.2.1 with its cluster component. Configure the chat separately against that install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
+Build and install Patchbay 0.3.0 with its cluster component. Configure the chat separately against that install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
 
 ```sh
 cmake -S . -B build/patchbay \

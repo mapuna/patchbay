@@ -1,5 +1,7 @@
 # Patchbay API and Source Reference
 
+The camera guide follows the operations in the order the host encounters them. Use the type names and source links here to find the implementation behind each step. [How Patchbay Works](GUIDE.md)
+
 ## API Terminology
 
 ### Hosts, Nodes, and Connections
@@ -9,6 +11,10 @@
 | Host | The application that embeds Patchbay. The host defines source identities, authorizes client subscriptions, and handles its own connections, protocols, and stream transformations. Patchbay coordinates placement and resolves routes. |
 | Cluster identifier, `cluster_id` | The opaque value shared by the members of one cluster. Patchbay uses it to verify the scope of peer messages and reservation tickets. |
 | Node, `NodeId`, `NodeIncarnation` | A node is a running instance of the host. Its configured `NodeId` stays the same across restarts. Each process start gets a new `NodeIncarnation`, so the cluster can distinguish messages from the previous process. Give distinct nodes distinct `NodeId` values. |
+| Worker endpoint, `PeerEndpoint` | Combines a stable node ID with a dial address and a TLS certificate DNS name. When A moves to another address, its certificate name still identifies A. |
+| Worker enrollment and join | Enrollment records A's endpoint through the local shard-zero leader. Join makes a particular running copy, such as `a-first`, the current worker for A. Dialer lookup uses the address accepted by the worker roster. |
+| Worker directory revision and cursor | Every recorded worker change occupies a numbered entry. A's last endpoint revision can be `1` while its last join is at `2`. A reader passing cursor `2` asks for changes after entry `2`. |
+| Expected revision | The caller names the record it used to make a decision. A delayed address change based on revision `1` receives `STALE_REVISION` after the endpoint reaches revision `4`. |
 | Logical source, `SourceId` | The input a client subscribes to, such as the video from one camera or the output of one inference request. The host maps every reference to that input to the same `SourceId`, which survives reconnects. Independent inference requests can share an HTTP endpoint and still have different source IDs. |
 | Source owner, upstream connection | The source owner is the node assigned to read a source. The upstream connection is the session between that node and the origin that produces the stream, such as the owner's RTSP session with a camera. |
 | Serving node, client session, `SessionId` | The serving node runs the host's egress work and delivers its subscriptions. A session can represent a connection, a recording job, or a group of subscriptions that must stay together. A `SessionId` identifies one such unit. |
@@ -26,9 +32,11 @@
 | Authority snapshot | A durable copy of committed placement state and retry history through a particular Raft index. A voter can install it before continuing with newer log entries. |
 | Booking inspection, `SessionAdmission::inspect()` | Looks up the original reservation key at the destination and reports its retained decision as of the destination's clock. An empty result means this process has no record of the booking. |
 | Peer control RPCs, `PeerControl` | `Hello` identifies a process. Other calls report load, reserve, inspect or cancel a slot, open a relay, or carry a command or replication message for a session shard. `NO_RECORD` after a lost reserve reply leaves Alice's original booking unresolved. |
-| Worker membership, `PeerMembership` | Combines configured endpoints with revisioned process records. An active worker can take new work. A draining worker keeps earlier bookings. A retired process cannot return under an old incarnation. |
-| Voter membership | The fixed voter list identifies the Raft replicas for each shard. The current voter incarnation is tracked independently of the worker state, so a node can stop taking sessions and keep voting. |
-| Home shard, `PeerShardMap` | A fixed voter group responsible for one key. The map hashes source IDs, session IDs, and admission request IDs in distinct namespaces. The session shard records the booking and the request shard remembers the arguments and issued ticket. |
+| Worker membership, `PeerMembership` | The local roster combines bootstrap endpoints with revisioned endpoint and process records. An active worker can take new work. A draining worker keeps earlier bookings. The roster remembers retired incarnations. |
+| Voter membership | Each shard's committed configuration identifies its current voters. Preconfigured spare replicas can catch up as learners before promotion. A replica's durable identity is tracked independently of the worker state, so a node can stop taking sessions and keep voting. |
+| Home shard, `PeerShardMap` | The shard responsible for a key under the configured map. The map hashes source IDs, session IDs, and admission request IDs in distinct namespaces. The session shard records the booking and the request shard remembers the arguments and issued ticket. |
+| Raft term, index, and quorum | The term numbers a leadership period and the index identifies a log position. A quorum is the majority of a shard's voters needed to commit a decision. With three voters, two can keep ordering decisions after one fails. |
+| Bootstrap and seed | Bootstrap supplies a process's initial configuration. A newly enrolled worker can contact a pinned seed to obtain the initial shard layout and read the replicated directory. A replica starts with configured identity and durable storage. |
 | Wire reservation key | Carries the session ID and generation, destination node and incarnation, and reservation ID. Generation zero is valid and must be sent explicitly. |
 | Peer trust, `PeerTrust` | The peer certificate must contain one DNS name that matches the name configured for its node ID. A peer control message must match the cluster, mode, and protocol version. A booking call must also come from the current process incarnation. |
 | Peer TLS credentials, `PeerTlsCredentials` | The application's certificate chain, private key, and trusted roots configure both ends of a peer connection. The listener requires a verified client certificate. The dialer verifies the server certificate and endpoint name. Both require TLS 1.3 or later. |
@@ -128,6 +136,15 @@ Suppose node A reads `camera-7` under ownership generation 4. Its authorized att
 
 `include/patchbay/` holds the public headers. `src/` holds the implementation used inside the library.
 
+| Work You Are Tracing | Worked Example |
+| --- | --- |
+| Peer TLS, configured identities, and enrollment | [A's address changes while it keeps its node ID](GUIDE.md#enrollment-and-revisions) |
+| Core state, count placement, binding, and capacity | [Alice and Bob compete for B's last slot](GUIDE.md#placement-and-admission) |
+| Booking authority, RPCs, and recovery | [B's reservation reply goes missing](GUIDE.md#admission-retries) |
+| Source records, adapters, observations, and directory updates | [A opens the camera and C takes over](GUIDE.md#source-ownership) |
+| Subscription routing, relay checks, pools, and queues | [Alice and Bob share a relay on B](GUIDE.md#subscriptions-and-relays) |
+| Replicated commands, shard selection, and SQLite storage | [Voters agree on changes and catch up after a restart](GUIDE.md#authority-and-quorum) |
+
 | File | Data or Operation |
 | --- | --- |
 | [include/patchbay/client_admission.hpp](include/patchbay/client_admission.hpp) | Defines the portable request, ticket, and outcomes for public client admission, plus the service and per-connection bind and close interfaces. |
@@ -172,11 +189,12 @@ Suppose node A reads `camera-7` under ownership generation 4. Its authorized att
 | [src/transport/cluster_source_placement.hpp](src/transport/cluster_source_placement.hpp) | Proposes a bounded batch of source moves using eligibility, owner incarnations, and prospective assignment counts. |
 | [src/transport/CMakeLists.txt](src/transport/CMakeLists.txt), [cmake/patchbay-core.cmake](cmake/patchbay-core.cmake), [cmake/patchbay-cluster-dependencies.cmake.in](cmake/patchbay-cluster-dependencies.cmake.in) | Build one core implementation for the library and probes and export the optional cluster archive with its dependencies. |
 | [src/transport/peer_control.proto](src/transport/peer_control.proto) | Defines discovery, load, booking, relay, Raft, worker directory, source, and checkpoint messages. |
-| [src/transport/peer_control_node.hpp](src/transport/peer_control_node.hpp), [src/transport/peer_control_node.cpp](src/transport/peer_control_node.cpp) | Own the listener, dialers, rosters, and local admission table. Filter eligible workers before reading their load. |
+| [src/transport/peer_control_node.hpp](src/transport/peer_control_node.hpp), [src/transport/peer_control_node.cpp](src/transport/peer_control_node.cpp) | Own the listener, dialers, rosters, and local admission table. A worker lookup holds its dialer for the call and rebuilds it when the roster accepts a different address. Authority lookups use configured replica endpoints. |
 | [src/transport/peer_control_service.hpp](src/transport/peer_control_service.hpp), [src/transport/peer_control_service.cpp](src/transport/peer_control_service.cpp) | Check exact processes and dispatch peer operations to the local admission table, relay reader, or shard. |
 | [src/transport/peer_control_transport.hpp](src/transport/peer_control_transport.hpp), [src/transport/peer_control_transport.cpp](src/transport/peer_control_transport.cpp) | Open a peer listener and send control, relay, and Raft calls. Match replies to the expected process and operation. |
-| [src/transport/peer_membership.hpp](src/transport/peer_membership.hpp) | Applies worker or voter incarnation records and preserves retired incarnations. |
-| [src/transport/worker_directory.hpp](src/transport/worker_directory.hpp) | Commits joins, drains, and departures in order, including retirement after confirmed process exit. Peers apply the records from their last observed cursor. |
+| [src/transport/peer_membership.hpp](src/transport/peer_membership.hpp) | Applies endpoint and process records to a local roster. If a committed change moves A's address, the roster checks the pinned certificate name and endpoint revision. It tracks retired worker incarnations independently. |
+| [src/transport/worker_directory.hpp](src/transport/worker_directory.hpp) | Applies committed enrollment, join, drain, and departure commands in order. A peer catching up after revision `3` can read from cursor `3`. The same history restores endpoints and process records from a snapshot. |
+| [src/transport/worker_endpoint_wire.hpp](src/transport/worker_endpoint_wire.hpp) | Converts A's endpoint between the directory and bootstrap wire records and the roster's node, address, and certificate name. |
 | [src/transport/peer_relay_io.hpp](src/transport/peer_relay_io.hpp), [src/transport/peer_relay_wire.hpp](src/transport/peer_relay_wire.hpp) | Define the host reader and encode the relay's exact stream and process identities. |
 | [src/transport/peer_relay_pool.hpp](src/transport/peer_relay_pool.hpp), [src/transport/peer_relay_pool.cpp](src/transport/peer_relay_pool.cpp) | Share a receiving relay and bound the queue for each local subscriber. |
 | [src/transport/peer_booking_commands.hpp](src/transport/peer_booking_commands.hpp), [src/transport/nuraft_booking_machine.hpp](src/transport/nuraft_booking_machine.hpp) | Apply committed commands deterministically and serialize the applied authority state for Raft snapshots. Authority reads pass through the Raft log and require a quorum. |
@@ -201,3 +219,13 @@ Suppose node A reads `camera-7` under ownership generation 4. Its authorized att
 | [tests/transport/vcpkg.json](tests/transport/vcpkg.json) | Declares the probe dependencies for a build that uses vcpkg manifest mode. |
 | [examples/chat](examples/chat/README.md) | Builds the standalone text chat against the installed cluster package and exercises placement, subscription delivery, and recovery in both modes. |
 | [examples/telemetry](examples/telemetry/README.md) | Builds the standalone sensor example against the installed in-memory core and shows how a terminal dashboard and a CSV recorder share one remote relay demand. |
+
+### Build and Repository Files
+
+| File | Data or Operation |
+| --- | --- |
+| [CMakeLists.txt](CMakeLists.txt) | Declares the package version and C++20 core, installs its public headers and static library, and allows builds to enable transport, Raft, or regression tests. |
+| [cmake/patchbay-config.cmake](cmake/patchbay-config.cmake) | Loads the exported targets when a separate application calls `find_package`. The chat example requests `cluster`, so a core-only install produces a missing-component error. |
+| [.clang-format](.clang-format), [.clang-tidy](.clang-tidy), [.clangd](.clangd) | Configure source formatting, static checks, and editor analysis. The editor settings help find headers in the local checkout. CMake supplies the actual build options. |
+| [.gitignore](.gitignore) | Keeps local outputs and scratch files out of the source inventory. |
+| [LICENSE](LICENSE) | States the project's license terms. |

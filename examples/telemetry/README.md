@@ -2,9 +2,11 @@
 
 The `field` worker owns one simulated room temperature sensor. The `collector` worker runs a terminal dashboard and a CSV recorder. Each job binds its own capacity ticket and subscribes to the Celsius readings. Patchbay groups both subscriptions as one remote relay demand because they share a worker, a stream, and a representation. The example uses the in-memory core to coordinate two logical workers in one process. The host reads and shares the sample in that process.
 
+The dashboard and recorder are both sessions because the host places and closes them independently. Each consumes one slot on `collector`. When the dashboard closes, the recorder's slot and subscription keep the shared relay demand alive. [Placement and Admission](../../GUIDE.md#placement-and-admission) · [Subscriptions and Relays](../../GUIDE.md#subscriptions-and-relays)
+
 ## Build and Run
 
-Run from the repository root on Linux with CMake and a C++20 compiler. Use the listed install prefix or set `CMAKE_PREFIX_PATH` to an existing Patchbay 0.2.1 installation.
+Run from the repository root on Linux with CMake and a C++20 compiler. Use the listed install prefix or set `CMAKE_PREFIX_PATH` to an existing Patchbay 0.3.0 installation.
 
 ```sh
 cmake -S . -B build/core -DCMAKE_BUILD_TYPE=Release

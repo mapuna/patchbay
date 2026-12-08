@@ -9,7 +9,7 @@ Copyright: Anupam Gupta <mapuna@gmail.com>
 cmake_minimum_required(VERSION 3.20)
 project(patchbay_telemetry LANGUAGES CXX)
 
-find_package(patchbay 0.2.1 EXACT CONFIG REQUIRED)
+find_package(patchbay 0.3.0 EXACT CONFIG REQUIRED)
 
 add_executable(telemetry telemetry.cpp)
 target_link_libraries(telemetry PRIVATE patchbay::patchbay)

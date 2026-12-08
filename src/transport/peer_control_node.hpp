@@ -2,7 +2,8 @@
  * compose a peer listener, configured dialers, membership, and the local
  * destination table. report discovered incarnations for the authority to
  * consider. use committed membership when dispatching existing bookings and
- * use active workers and current load when proposing new ones.
+ * use active workers and current load when proposing new ones. retain each
+ * dialer across a call and keep consensus endpoints on the voter roster.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -53,6 +54,7 @@ public:
                     PeerAuthorityOperations authority = { });
 
     [[nodiscard]] int port( ) const { return listener->port( ); }
+    void              shutdown( ) { listener.reset( ); }
 
     /* discovery leaves the worker list unchanged. */
     [[nodiscard]] std::optional<NodeIncarnation> discover(
@@ -60,6 +62,14 @@ public:
 
     [[nodiscard]] CoreStatus apply_worker(const NodeId& node,
                                           PeerWorker    worker);
+    [[nodiscard]] CoreStatus apply_worker_endpoint(const PeerEndpoint& endpoint,
+                                                   std::uint64_t revision) {
+        return membership.apply_endpoint(endpoint, revision);
+    }
+    [[nodiscard]] CoreStatus check_worker_endpoint(
+        const PeerEndpoint& endpoint) const {
+        return membership.check_endpoint(endpoint);
+    }
     [[nodiscard]] CoreStatus apply_voter(const NodeId& node, PeerWorker voter) {
         return voters.apply(node, std::move(voter));
     }
@@ -98,13 +108,20 @@ public:
     [[nodiscard]] SessionAdmission& destination( ) { return admission; }
 
 private:
-    void configure_dialers(std::span<const PeerEndpoint> endpoints,
-                           const PeerTlsMaterial&        tls,
-                           std::chrono::milliseconds     rpc_timeout);
+    using Dialer = std::shared_ptr<const PeerControlClient>;
 
-    [[nodiscard]] bool                     current(const NodeId&          node,
-                                                   const NodeIncarnation& incarnation) const;
-    [[nodiscard]] const PeerControlClient* client(const NodeId& node) const;
+    struct WorkerDialer {
+        std::string address;
+        Dialer      client;
+    };
+
+    void configure_dialers(std::span<const PeerEndpoint> endpoints);
+    [[nodiscard]] Dialer make_dialer(const PeerEndpoint& endpoint) const;
+
+    [[nodiscard]] bool   current(const NodeId&          node,
+                                 const NodeIncarnation& incarnation) const;
+    [[nodiscard]] Dialer worker_dialer(const NodeId& node) const;
+    [[nodiscard]] Dialer authority_dialer(const NodeId& node) const;
     [[nodiscard]] std::optional<PeerControlMember> service_member(
         const NodeId& node) const;
     [[nodiscard]] static std::optional<PeerControlMember> accepted_member(
@@ -114,16 +131,20 @@ private:
     [[nodiscard]] SessionBookingInspection local_observation(
         const SessionReservationKey& key);
 
-    NodeRegistration                                     local;
-    NodeIncarnation                                      replica_incarnation;
-    PeerMembership                                       membership;
-    PeerMembership                                       voters;
-    SessionAdmission                                     admission;
-    std::mutex                                           local_updates;
-    PeerBookingAuthorizer                                authorizer;
-    PeerControlService                                   service;
-    std::map<NodeId, std::unique_ptr<PeerControlClient>> clients;
-    std::unique_ptr<PeerControlListener>                 listener;
+    NodeRegistration                          local;
+    NodeIncarnation                           replica_incarnation;
+    PeerMembership                            membership;
+    PeerMembership                            voters;
+    SessionAdmission                          admission;
+    std::mutex                                local_updates;
+    PeerBookingAuthorizer                     authorizer;
+    PeerControlService                        service;
+    std::shared_ptr<grpc::ChannelCredentials> dialer_credentials;
+    std::chrono::milliseconds                 rpc_timeout;
+    std::map<NodeId, Dialer>                  authority_dialers;
+    mutable std::mutex                        dialer_mutex;
+    mutable std::map<NodeId, WorkerDialer>    worker_dialers;
+    std::unique_ptr<PeerControlListener>      listener;
 };
 
 }  // namespace patchbay::transport

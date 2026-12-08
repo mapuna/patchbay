@@ -44,6 +44,7 @@ constexpr unsigned int CHECKPOINT_INTERVAL = 150;
 const std::array NAMES{"raft-alpha", "raft-beta", "raft-gamma", "raft-ingress"};
 constexpr auto   STANDBY          = "raft-delta";
 constexpr auto   RESTART          = "raft-restart";
+constexpr auto   ENROLLED         = "raft-enrolled";
 constexpr std::size_t VOTER_COUNT = 3;
 constexpr std::size_t DESTINATION = 1;
 const SourceId        CAMERA{.value = "camera"};
@@ -230,7 +231,8 @@ std::unique_ptr<ClusterCore> make_cluster(std::string_view       name,
             .endpoints         = endpoints,
             .shards            = std::vector(PEER ? 2U : 1U, voters),
             .storage_directory = DIRECTORY,
-            .storage           = ClusterStorage::CREATE},
+            .storage           = ClusterStorage::CREATE,
+            .seeds             = {}},
         ClusterTls{.trusted_roots     = material.trusted_roots,
                    .private_key       = material.private_key,
                    .certificate_chain = material.certificate_chain},
@@ -268,7 +270,8 @@ std::unique_ptr<ClientSessionBinding> hold_recovery_session(
     return binding;
 }
 
-void publish_camera(ClusterCore& owner) {
+void publish_camera(ClusterCore&     owner,
+                    std::string_view owner_name = NAMES.at(DESTINATION)) {
     join_cluster(owner);
     CoreUpdate registered;
     wait_for(
@@ -278,7 +281,7 @@ void publish_camera(ClusterCore& owner) {
             return applied(registered.status);
         },
         "could not register camera");
-    const std::array ELIGIBLE{NodeId{.value = NAMES.at(DESTINATION)}};
+    const std::array ELIGIBLE{NodeId{.value = std::string(owner_name)}};
     std::optional<ClusterSourceOwner> chosen;
     wait_for(
         [&] {
@@ -310,6 +313,236 @@ void publish_camera(ClusterCore& owner) {
             "could not publish the ready camera");
     require(owner.resolve_route(PREVIEW).kind == SubscriptionRouteKind::LOCAL,
             "camera owner could not resolve the local route");
+}
+
+std::string enrollment_port(CoordinationMode mode, bool seed) {
+    if (mode == CoordinationMode::PEER) {
+        return seed ? "50115" : "50117";
+    }
+    return seed ? "50116" : "50118";
+}
+
+NodeRegistration enrollment_registration(CoordinationMode mode, bool seed) {
+    auto local       = registration(seed ? NAMES.back( ) : ENROLLED);
+    local.mode       = mode;
+    local.cluster_id = mode == CoordinationMode::PEER
+                           ? "enrollment-peer"
+                           : "enrollment-coordinator";
+    return local;
+}
+
+std::unique_ptr<ClusterCore> make_enrollment_cluster(
+    CoordinationMode mode, bool seed, const PeerTlsMaterial& material) {
+    ClusterOptions options{
+        .local              = enrollment_registration(mode, seed),
+        .listener           = "0.0.0.0:" + enrollment_port(mode, seed),
+        .endpoints          = { },
+        .shards             = { },
+        .storage_directory  = { },
+        .rpc_timeout        = std::chrono::milliseconds(750),
+        .relay_queue_chunks = 128,
+        .seeds              = { },
+    };
+    const NodeId SEED{.value = NAMES.back( )};
+    const auto   ADDRESS = SEED.value + ":" + enrollment_port(mode, true);
+    if (seed) {
+        options.endpoints.push_back({.node              = SEED,
+                                     .address           = ADDRESS,
+                                     .certificate_dns   = SEED.value,
+                                     .voter_incarnation = NodeIncarnation{
+                                         .value = "enrollment-replica"}});
+        options.shards.assign(mode == CoordinationMode::PEER ? 2U : 1U,
+                              {{.node = SEED, .id = 1}});
+        options.storage = ClusterStorage::CREATE;
+        options.storage_directory =
+            std::filesystem::path("/raft") / options.local.cluster_id;
+        std::filesystem::create_directories(options.storage_directory);
+    } else {
+        options.seeds = {
+            {.node            = SEED,
+             .address         = SEED.value + ":1",
+             .certificate_dns = SEED.value},
+            {.node = SEED, .address = ADDRESS, .certificate_dns = SEED.value}};
+    }
+    return std::make_unique<ClusterCore>(
+        options,
+        ClusterTls{.trusted_roots     = material.trusted_roots,
+                   .private_key       = material.private_key,
+                   .certificate_chain = material.certificate_chain},
+        ClusterRelayHost{
+            .allowed =
+                [](const ClusterRelayRequest& request) {
+                    return request.stream.assignment.source_id == CAMERA &&
+                           request.representation == PREVIEW.representation &&
+                           request.receiver.value == NAMES.back( );
+                },
+            .open =
+                [](const ClusterRelayRequest&) {
+                    return std::make_unique<CameraReader>( );
+                }});
+}
+
+void serve_enrolled_worker(const PeerTlsMaterial& material) {
+    std::array<std::unique_ptr<ClusterCore>, 2> workers;
+    const std::array                            MODES{CoordinationMode::PEER,
+                           CoordinationMode::COORDINATOR};
+    const auto                                  DEADLINE =
+        std::chrono::steady_clock::now( ) + std::chrono::minutes(2);
+    for (std::size_t index = 0; index < MODES.size( ); ++index) {
+        while (!workers.at(index)) {
+            try {
+                workers.at(index) =
+                    make_enrollment_cluster(MODES.at(index), false, material);
+            } catch (const std::runtime_error&) {
+                if (std::chrono::steady_clock::now( ) >= DEADLINE) {
+                    throw;
+                }
+                std::this_thread::sleep_for(RETRY_DELAY);
+            }
+        }
+        publish_camera(*workers.at(index), ENROLLED);
+        std::cout << "Seed-only worker joined and published the test camera in "
+                  << (MODES.at(index) == CoordinationMode::PEER ? "peer"
+                                                                : "coordinator")
+                  << " mode\n"
+                  << std::flush;
+    }
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::hours(1));
+    }
+}
+
+void check_enrollment(ClusterCore& core, CoordinationMode mode,
+                      const PeerTlsMaterial& worker_tls) {
+    join_cluster(core);
+    const NodeId            SEED{.value = NAMES.back( )};
+    const NodeId            WORKER{.value = ENROLLED};
+    const PeerControlClient BOOTSTRAP(
+        SEED.value + ":" + enrollment_port(mode, true),
+        enrollment_registration(mode, false),
+        {.cluster_id      = enrollment_registration(mode, false).cluster_id,
+         .mode            = mode,
+         .node_id         = SEED,
+         .certificate_dns = SEED.value},
+        worker_tls, TIMEOUT);
+    require(!BOOTSTRAP.bootstrap( ),
+            "an unenrolled worker received bootstrap configuration");
+    ClusterEndpoint endpoint{
+        .node            = WORKER,
+        .address         = WORKER.value + ":" + enrollment_port(mode, false),
+        .certificate_dns = WORKER.value};
+    auto conflict            = endpoint;
+    conflict.certificate_dns = SEED.value;
+    require(core.enroll_worker(conflict, 0).status == CoreStatus::CONFLICT,
+            "enrollment accepted a configured voter's certificate name");
+    auto invalid    = endpoint;
+    invalid.address = "invalid address";
+    require(core.enroll_worker(invalid, 0).status == CoreStatus::INVALID,
+            "enrollment accepted a malformed dial address");
+    const auto ENROLLED_RESULT = core.enroll_worker(endpoint, 0);
+    require(ENROLLED_RESULT.status == CoreStatus::APPLIED &&
+                ENROLLED_RESULT.revision > 0,
+            "operator could not enroll the worker");
+    require(core.read_worker_enrollment(WORKER).has_value( ),
+            "authority could not apply its committed enrollment");
+    wait_for([&] { return BOOTSTRAP.bootstrap( ).has_value( ); },
+             "seed never confirmed the enrolled identity");
+    const PeerControlClient WRONG_SEED(
+        SEED.value + ":" + enrollment_port(mode, true),
+        enrollment_registration(mode, false),
+        {.cluster_id      = enrollment_registration(mode, false).cluster_id,
+         .mode            = mode,
+         .node_id         = SEED,
+         .certificate_dns = "wrong-seed"},
+        worker_tls, TIMEOUT);
+    require(!WRONG_SEED.bootstrap( ),
+            "bootstrap accepted a different seed certificate name");
+    wait_for(
+        [&] {
+            return core.resolve_route(PREVIEW).kind ==
+                   SubscriptionRouteKind::REMOTE;
+        },
+        "seed-only worker never joined and published its camera");
+
+    const auto              ADMISSION = core.client_admission( );
+    SessionAdmissionRequest request{
+        .request_id     = "dynamic-first",
+        .connection     = {.session_id = {.value = "dynamic-first"}},
+        .eligible_nodes = std::vector<NodeId>{WORKER}};
+    const auto FIRST = reserve(*ADMISSION, request);
+    require(
+        FIRST.serving_node_id == WORKER &&
+            ADMISSION->cancel_session(FIRST) == SessionCancelResult::CANCELLED,
+        "seed-only worker did not serve its first slot");
+
+    const SessionAdmissionRequest VIEWER_REQUEST{
+        .request_id     = "dynamic-viewer",
+        .connection     = {.session_id = {.value = "dynamic-viewer"}},
+        .eligible_nodes = std::vector<NodeId>{SEED}};
+    const auto VIEWER = reserve(*ADMISSION, VIEWER_REQUEST);
+    auto binding = ADMISSION->prepare_connection(VIEWER_REQUEST.connection);
+    require(binding &&
+                binding->bind_session(VIEWER) == SessionBindResult::BOUND &&
+                core.set_subscriptions(VIEWER, 0, std::array{PREVIEW}).status ==
+                    CoreStatus::APPLIED,
+            "viewer could not subscribe to the enrolled source owner");
+    auto relay = core.subscribe_relay(VIEWER, PREVIEW);
+    require(relay && relay->read(TIMEOUT).chunk != nullptr,
+            "seed-only worker did not open its camera relay");
+
+    auto unavailable    = endpoint;
+    unavailable.address = "127.0.0.1:1";
+    const auto MOVED =
+        core.enroll_worker(unavailable, ENROLLED_RESULT.revision);
+    require(MOVED.status == CoreStatus::APPLIED,
+            "could not change worker address");
+    const auto CURRENT = core.read_worker_enrollment(WORKER);
+    require(CURRENT && CURRENT->revision == MOVED.revision &&
+                CURRENT->endpoint.address == unavailable.address,
+            "worker directory did not apply the new endpoint");
+    const auto STALE = core.enroll_worker(endpoint, ENROLLED_RESULT.revision);
+    require(STALE.status == CoreStatus::STALE_REVISION &&
+                STALE.revision == MOVED.revision,
+            "stale address update was not fenced");
+    request.request_id                  = "dynamic-unavailable";
+    request.connection.session_id.value = "dynamic-unavailable";
+    const auto UNAVAILABLE              = ADMISSION->reserve_session(request);
+    require(std::holds_alternative<SessionReserveFailure>(UNAVAILABLE),
+            "the old dialer accepted a fresh request after an address change");
+    require(
+        relay->read(TIMEOUT).chunk != nullptr,
+        "replacing the cached dialer interrupted the existing camera relay");
+
+    endpoint.address = "raft-enrolled-alt:" + enrollment_port(mode, false);
+    require(core.enroll_worker(endpoint, MOVED.revision).status ==
+                    CoreStatus::APPLIED &&
+                core.read_worker_enrollment(WORKER).has_value( ),
+            "could not restore the worker at its alternate address");
+    request.request_id                  = "dynamic-restored";
+    request.connection.session_id.value = "dynamic-restored";
+    const auto RESTORED                 = reserve(*ADMISSION, request);
+    require(RESTORED.serving_incarnation == FIRST.serving_incarnation &&
+                ADMISSION->cancel_session(RESTORED) ==
+                    SessionCancelResult::CANCELLED,
+            "address change did not preserve the live worker incarnation");
+
+    relay->close( );
+    relay = core.subscribe_relay(VIEWER, PREVIEW);
+    require(relay && relay->read(TIMEOUT).chunk != nullptr,
+            "seed-only worker did not relay from its changed address");
+    std::cout << (mode == CoordinationMode::PEER ? "Peer" : "Coordinator")
+              << " dynamic enrollment, address change and live relay retention "
+                 "passed\n";
+}
+
+void run_enrollment(const PeerTlsMaterial& material,
+                    const PeerTlsMaterial& worker_tls) {
+    const auto PEER =
+        make_enrollment_cluster(CoordinationMode::PEER, true, material);
+    const auto COORDINATOR =
+        make_enrollment_cluster(CoordinationMode::COORDINATOR, true, material);
+    check_enrollment(*PEER, CoordinationMode::PEER, worker_tls);
+    check_enrollment(*COORDINATOR, CoordinationMode::COORDINATOR, worker_tls);
 }
 
 std::jthread start_camera_retirement(ClusterCore& owner) {
@@ -716,6 +949,12 @@ int main(int argc, char** argv) {
             require(PEER_BINDING && COORDINATOR_BINDING,
                     "worker had no live sessions at exit");
             std::_Exit(EXIT_SUCCESS);
+        } else if (ROLE == "enrolled-worker") {
+            serve_enrolled_worker(MATERIAL);
+        } else if (ROLE == "enrollment-driver") {
+            run_enrollment(
+                MATERIAL,
+                test::read_tls_material(ARGS[2], "/credentials/raft-enrolled"));
         } else {
             serve(ROLE, MATERIAL);
         }

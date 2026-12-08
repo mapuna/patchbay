@@ -1,7 +1,9 @@
 /*
  * start one worker's peer endpoints and use committed membership for
- * discovery, placement samples, and booking delivery. contact the exact
- * process in a reservation. keep in-process booking operations on the
+ * discovery, placement samples, and booking delivery. rebuild a worker's
+ * dialer when its committed address changes and keep calls in flight valid.
+ * use the configured authority endpoints for shard operations. contact the
+ * exact process in a reservation. keep in-process booking operations on the
  * same admission table and policy that serve remote requests.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
@@ -41,31 +43,30 @@ PeerControlNode::PeerControlNode(PeerControlOptions      options,
                    [this] { return current(local.node_id, local.incarnation); },
                .relays    = std::move(relays),
                .authority = voter_policy(std::move(authority))},
-              replica_incarnation) {
+              replica_incarnation),
+      dialer_credentials(make_peer_tls_credentials(tls).dialer),
+      rpc_timeout(options.rpc_timeout) {
     if (!membership.find(local.node_id) || !authorizer ||
         options.rpc_timeout <= std::chrono::milliseconds::zero( )) {
         throw std::invalid_argument("incomplete peer worker configuration");
     }
     admission.set_draining(true);
-    configure_dialers(options.endpoints, tls, options.rpc_timeout);
+    configure_dialers(options.endpoints);
     listener =
         std::make_unique<PeerControlListener>(options.listener, service, tls);
 }
 
-void PeerControlNode::configure_dialers(std::span<const PeerEndpoint> endpoints,
-                                        const PeerTlsMaterial&        tls,
-                                        std::chrono::milliseconds rpc_timeout) {
+void PeerControlNode::configure_dialers(
+    std::span<const PeerEndpoint> endpoints) {
     for (const auto& endpoint : endpoints) {
         if (endpoint.node == local.node_id) {
             continue;
         }
-        const PeerTrust TRUST{.cluster_id      = local.cluster_id,
-                              .mode            = local.mode,
-                              .node_id         = endpoint.node,
-                              .certificate_dns = endpoint.certificate_dns};
-        clients.emplace(endpoint.node, std::make_unique<PeerControlClient>(
-                                           endpoint.address, local, TRUST, tls,
-                                           rpc_timeout, replica_incarnation));
+        auto dialer = make_dialer(endpoint);
+        authority_dialers.emplace(endpoint.node, dialer);
+        worker_dialers.emplace(endpoint.node,
+                               WorkerDialer{.address = endpoint.address,
+                                            .client  = std::move(dialer)});
     }
 }
 
@@ -111,9 +112,40 @@ bool PeerControlNode::current(const NodeId&          node,
            MEMBER->worker->state != PeerWorkerState::LEFT;
 }
 
-const PeerControlClient* PeerControlNode::client(const NodeId& node) const {
-    const auto POSITION = clients.find(node);
-    return POSITION != clients.end( ) ? POSITION->second.get( ) : nullptr;
+PeerControlNode::Dialer PeerControlNode::make_dialer(
+    const PeerEndpoint& endpoint) const {
+    const PeerTrust TRUST{.cluster_id      = local.cluster_id,
+                          .mode            = local.mode,
+                          .node_id         = endpoint.node,
+                          .certificate_dns = endpoint.certificate_dns};
+    return std::make_shared<const PeerControlClient>(
+        endpoint.address, local, TRUST, dialer_credentials, rpc_timeout,
+        replica_incarnation);
+}
+
+PeerControlNode::Dialer PeerControlNode::authority_dialer(
+    const NodeId& node) const {
+    const auto POSITION = authority_dialers.find(node);
+    return POSITION != authority_dialers.end( ) ? POSITION->second : nullptr;
+}
+
+PeerControlNode::Dialer PeerControlNode::worker_dialer(
+    const NodeId& node) const {
+    const std::scoped_lock LOCK(dialer_mutex);
+    const auto             MEMBER = membership.find(node);
+    if (!MEMBER || node == local.node_id) {
+        return nullptr;
+    }
+    const auto CACHED = worker_dialers.find(node);
+    if (CACHED != worker_dialers.end( ) &&
+        CACHED->second.address == MEMBER->endpoint.address) {
+        return CACHED->second.client;
+    }
+    auto dialer = make_dialer(MEMBER->endpoint);
+    worker_dialers.insert_or_assign(
+        node,
+        WorkerDialer{.address = MEMBER->endpoint.address, .client = dialer});
+    return dialer;
 }
 
 std::optional<NodeIncarnation> PeerControlNode::discover(
@@ -121,8 +153,8 @@ std::optional<NodeIncarnation> PeerControlNode::discover(
     if (node == local.node_id) {
         return local.incarnation;
     }
-    const auto* dialer = client(node);
-    return dialer != nullptr ? dialer->hello( ) : std::nullopt;
+    const auto DIALER = worker_dialer(node);
+    return DIALER != nullptr ? DIALER->hello( ) : std::nullopt;
 }
 
 CoreStatus PeerControlNode::apply_worker(const NodeId& node,
@@ -167,11 +199,12 @@ std::vector<SessionBookingCandidate> PeerControlNode::session_candidates(
                 load = PeerSessionLoad{.limit = local.session_limit,
                                        .load  = admission.load( )};
             }
-        } else if (const auto* dialer = client(node)) {
-            load = dialer->read_load(incarnation);
+        } else if (const auto DIALER = worker_dialer(node)) {
+            load = DIALER->read_load(incarnation);
         }
         const auto CURRENT = membership.find(node);
-        if (load && CURRENT && CURRENT->worker == worker) {
+        if (load && CURRENT && CURRENT->worker == worker &&
+            CURRENT->endpoint.address == endpoint.address) {
             result.push_back({
                 .placement   = {.node_id       = node,
                                 .load          = load->load,
@@ -201,8 +234,8 @@ std::optional<SessionBookingReserveEndpoint> PeerControlNode::booking_endpoint(
                 return std::nullopt;
             }
             if (reservation.serving_node_id != local.node_id) {
-                const auto* dialer = client(reservation.serving_node_id);
-                return dialer != nullptr ? dialer->reserve(reservation)
+                const auto DIALER = worker_dialer(reservation.serving_node_id);
+                return DIALER != nullptr ? DIALER->reserve(reservation)
                                          : std::nullopt;
             }
             if (authorizer(PeerBookingOperation::RESERVE, local.node_id,
@@ -234,8 +267,8 @@ SessionBookingInspection PeerControlNode::inspect(
         return { };
     }
     if (key.serving_node_id != local.node_id) {
-        const auto* dialer = client(key.serving_node_id);
-        return dialer != nullptr ? dialer->inspect(key)
+        const auto DIALER = worker_dialer(key.serving_node_id);
+        return DIALER != nullptr ? DIALER->inspect(key)
                                  : SessionBookingInspection{ };
     }
     if (authorizer(PeerBookingOperation::INSPECT, local.node_id,
@@ -252,8 +285,8 @@ SessionBookingInspection PeerControlNode::cancel(
         return { };
     }
     if (key.serving_node_id != local.node_id) {
-        const auto* dialer = client(key.serving_node_id);
-        return dialer != nullptr ? dialer->cancel(key)
+        const auto DIALER = worker_dialer(key.serving_node_id);
+        return DIALER != nullptr ? DIALER->cancel(key)
                                  : SessionBookingInspection{ };
     }
     if (authorizer(PeerBookingOperation::CANCEL, local.node_id,
@@ -272,11 +305,11 @@ PeerRelayResult PeerControlNode::relay(const PeerFeedKey&     key,
         !current(owner.owner_id, owner.owner_incarnation)) {
         return PeerRelayResult::UNAVAILABLE;
     }
-    const auto* dialer = client(owner.owner_id);
-    if (dialer == nullptr) {
+    const auto DIALER = worker_dialer(owner.owner_id);
+    if (DIALER == nullptr) {
         return PeerRelayResult::UNAVAILABLE;
     }
-    return dialer->relay(
+    return DIALER->relay(
         key,
         [&](std::string_view chunk) {
             return current(local.node_id, local.incarnation) &&
@@ -289,28 +322,28 @@ PeerRelayResult PeerControlNode::relay(const PeerFeedKey&     key,
 std::optional<v1::RaftExchangeReply> PeerControlNode::exchange(
     const NodeId& peer, v1::RaftExchange request,
     std::chrono::milliseconds deadline) const {
-    const auto* dialer = client(peer);
-    const auto  MEMBER = accepted_member(voters, peer);
-    if (dialer == nullptr || !MEMBER || !MEMBER->current_incarnation ||
+    const auto DIALER = authority_dialer(peer);
+    const auto MEMBER = accepted_member(voters, peer);
+    if (DIALER == nullptr || !MEMBER || !MEMBER->current_incarnation ||
         !local_is_voter( )) {
         return std::nullopt;
     }
-    return dialer->exchange(*MEMBER->current_incarnation, std::move(request),
+    return DIALER->exchange(*MEMBER->current_incarnation, std::move(request),
                             deadline);
 }
 
 std::optional<v1::BookingCommandResult> PeerControlNode::submit(
     const NodeId& peer, std::uint64_t shard,
     const v1::BookingCommand& command) const {
-    const auto* dialer = client(peer);
+    const auto  DIALER = authority_dialer(peer);
     const auto  MEMBER = accepted_member(voters, peer);
     const auto& worker = command.worker( );
-    if (dialer == nullptr || !MEMBER || !MEMBER->current_incarnation ||
+    if (DIALER == nullptr || !MEMBER || !MEMBER->current_incarnation ||
         (!worker.has_join( ) && !worker.has_read_after( ) &&
          !current(local.node_id, local.incarnation))) {
         return std::nullopt;
     }
-    return dialer->submit(*MEMBER->current_incarnation, shard, command);
+    return DIALER->submit(*MEMBER->current_incarnation, shard, command);
 }
 
 }  // namespace patchbay::transport

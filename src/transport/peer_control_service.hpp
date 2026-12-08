@@ -52,6 +52,8 @@ struct PeerAuthorityOperations {
                                                                    submit;
     std::function<std::optional<PeerControlMember>(const NodeId&)> find_voter;
     std::function<bool( )> local_is_voter;
+    std::function<std::optional<v1::ClusterBootstrapReply>(const NodeId&)>
+        bootstrap;
 };
 
 /*
@@ -167,6 +169,10 @@ public:
     grpc::Status OpenRelay(grpc::ServerContext*                context,
                            const v1::OpenRelayRequest*         request,
                            grpc::ServerWriter<v1::RelayFrame>* writer) override;
+
+    grpc::Status Bootstrap(grpc::ServerContext*       context,
+                           const v1::HelloRequest*    request,
+                           v1::ClusterBootstrapReply* response) override;
 
     grpc::Status ExchangeRaft(grpc::ServerContext*    context,
                               const v1::RaftExchange* request,

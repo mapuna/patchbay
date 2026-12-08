@@ -3,6 +3,8 @@
  * authority, local destination, and relay pool. check the live destination
  * before applying local subscriptions and drive upstream operations only
  * on the assigned process after committing their dispatch revision.
+ * obtain a worker's startup configuration from a pinned seed when the host
+ * supplies seed contacts, and submit operator enrollments to shard zero.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -28,19 +30,135 @@
 #include "peer_raft_node.hpp"
 #include "peer_relay_pool.hpp"
 #include "source_authority_wire.hpp"
+#include "worker_endpoint_wire.hpp"
 
 namespace patchbay {
 namespace {
 
 using namespace transport;
 
+[[nodiscard]] PeerEndpoint peer_endpoint(const ClusterEndpoint& endpoint) {
+    return {.node            = endpoint.node,
+            .address         = endpoint.address,
+            .certificate_dns = endpoint.certificate_dns};
+}
+
+[[nodiscard]] ClusterEndpoint cluster_endpoint(const v1::WorkerEndpoint& wire) {
+    auto endpoint = decode_worker_endpoint(wire);
+    return {.node            = std::move(endpoint.node),
+            .address         = std::move(endpoint.address),
+            .certificate_dns = std::move(endpoint.certificate_dns)};
+}
+
+[[nodiscard]] v1::ClusterBootstrapReply bootstrap_configuration(
+    const ClusterOptions& options) {
+    v1::ClusterBootstrapReply result;
+    for (const auto& endpoint : options.endpoints) {
+        auto& entry = *result.add_endpoints( );
+        *entry.mutable_endpoint( ) =
+            encode_worker_endpoint(peer_endpoint(endpoint));
+        if (endpoint.voter_incarnation) {
+            entry.set_voter_incarnation(endpoint.voter_incarnation->value);
+        }
+    }
+    for (const auto& shard : options.shards) {
+        auto& entry = *result.add_shards( );
+        for (const auto& voter : shard) {
+            auto& replica = *entry.add_replicas( );
+            replica.set_node_id(voter.node.value);
+            replica.set_voter_id(voter.id);
+            replica.set_standby(voter.standby);
+        }
+    }
+    return result;
+}
+
+[[nodiscard]] ClusterOptions decode_bootstrap(
+    const ClusterOptions& options, const ClusterSeed& seed,
+    const v1::ClusterBootstrapReply& reply) {
+    auto resolved = options;
+    for (const auto& entry : reply.endpoints( )) {
+        auto endpoint = cluster_endpoint(entry.endpoint( ));
+        if (entry.has_voter_incarnation( )) {
+            endpoint.voter_incarnation =
+                NodeIncarnation{.value = entry.voter_incarnation( )};
+        }
+        resolved.endpoints.push_back(std::move(endpoint));
+    }
+    const auto SEED = std::ranges::find(resolved.endpoints, seed.node,
+                                        &ClusterEndpoint::node);
+    if (SEED == resolved.endpoints.end( ) ||
+        SEED->certificate_dns != seed.certificate_dns) {
+        throw std::invalid_argument(
+            "seed configuration omits its pinned identity");
+    }
+    for (const auto& shard : reply.shards( )) {
+        auto& group = resolved.shards.emplace_back( );
+        for (const auto& replica : shard.replicas( )) {
+            if (replica.node_id( ) == options.local.node_id.value) {
+                throw std::invalid_argument(
+                    "a replica must use configured bootstrap");
+            }
+            group.push_back({.node    = {.value = replica.node_id( )},
+                             .id      = replica.voter_id( ),
+                             .standby = replica.standby( )});
+        }
+    }
+    auto       local    = cluster_endpoint(reply.caller_endpoint( ));
+    const auto PREVIOUS = std::ranges::find(resolved.endpoints, local.node,
+                                            &ClusterEndpoint::node);
+    if (PREVIOUS == resolved.endpoints.end( )) {
+        resolved.endpoints.push_back(std::move(local));
+    } else {
+        if (PREVIOUS->voter_incarnation ||
+            PREVIOUS->certificate_dns != local.certificate_dns) {
+            throw std::invalid_argument(
+                "worker bootstrap conflicts with configured identity");
+        }
+        PREVIOUS->address = std::move(local.address);
+    }
+    return resolved;
+}
+
+[[nodiscard]] ClusterOptions resolve_options(const ClusterOptions& options,
+                                             const ClusterTls&     tls) {
+    if (options.seeds.empty( )) {
+        return options;
+    }
+    if (!options.endpoints.empty( ) || !options.shards.empty( ) ||
+        options.storage == ClusterStorage::CREATE ||
+        !options.storage_directory.empty( )) {
+        throw std::invalid_argument(
+            "worker seeds require worker-only bootstrap options");
+    }
+    const auto CREDENTIALS =
+        make_peer_tls_credentials({.trusted_roots     = tls.trusted_roots,
+                                   .private_key       = tls.private_key,
+                                   .certificate_chain = tls.certificate_chain})
+            .dialer;
+    for (const auto& seed : options.seeds) {
+        if (seed.node == options.local.node_id) {
+            throw std::invalid_argument("worker seed cannot be the local node");
+        }
+        const PeerControlClient CLIENT(
+            seed.address, options.local,
+            {.cluster_id      = options.local.cluster_id,
+             .mode            = options.local.mode,
+             .node_id         = seed.node,
+             .certificate_dns = seed.certificate_dns},
+            CREDENTIALS, options.rpc_timeout);
+        if (const auto REPLY = CLIENT.bootstrap( )) {
+            return decode_bootstrap(options, seed, *REPLY);
+        }
+    }
+    throw std::runtime_error("no seed confirmed worker enrollment");
+}
+
 [[nodiscard]] PeerRaftOptions configure(const ClusterOptions& options) {
     std::vector<PeerEndpoint> peers;
     peers.reserve(options.endpoints.size( ));
     for (const auto& endpoint : options.endpoints) {
-        peers.push_back({.node            = endpoint.node,
-                         .address         = endpoint.address,
-                         .certificate_dns = endpoint.certificate_dns});
+        peers.push_back(peer_endpoint(endpoint));
     }
     std::vector<PeerShardVoters> shards;
     shards.reserve(options.shards.size( ));
@@ -75,6 +193,9 @@ using namespace transport;
             .rpc_timeout          = options.rpc_timeout,
             .replica              = LOCAL != options.endpoints.end( )
                                         ? LOCAL->voter_incarnation
+                                        : std::nullopt,
+            .bootstrap            = options.seeds.empty( )
+                                        ? std::optional{bootstrap_configuration(options)}
                                         : std::nullopt};
 }
 
@@ -397,7 +518,8 @@ struct ClusterCore::State {
 
 ClusterCore::ClusterCore(const ClusterOptions& options, const ClusterTls& tls,
                          ClusterRelayHost relays)
-    : state(std::make_unique<State>(options, tls, std::move(relays))) {}
+    : state(std::make_unique<State>(resolve_options(options, tls), tls,
+                                    std::move(relays))) {}
 
 ClusterCore::~ClusterCore( ) = default;
 
@@ -405,6 +527,31 @@ int ClusterCore::port( ) const { return state->raft.control( ).port( ); }
 
 CoreStatus ClusterCore::join_node( ) {
     return state->change_membership(v1::WorkerCommand::kJoin);
+}
+
+CoreUpdate ClusterCore::enroll_worker(const ClusterEndpoint& endpoint,
+                                      std::uint64_t expected_revision) {
+    if (endpoint.voter_incarnation) {
+        return {.status = CoreStatus::INVALID};
+    }
+    return state->raft.enroll_worker(peer_endpoint(endpoint),
+                                     expected_revision);
+}
+
+std::optional<ClusterWorkerEnrollment> ClusterCore::read_worker_enrollment(
+    const NodeId& node) const {
+    if (!state->raft.refresh_workers( )) {
+        return std::nullopt;
+    }
+    const auto MEMBER = state->raft.control( ).member(node);
+    if (!MEMBER || MEMBER->endpoint_revision == 0) {
+        return std::nullopt;
+    }
+    return ClusterWorkerEnrollment{
+        .endpoint = {.node            = MEMBER->endpoint.node,
+                     .address         = MEMBER->endpoint.address,
+                     .certificate_dns = MEMBER->endpoint.certificate_dns},
+        .revision = MEMBER->endpoint_revision};
 }
 
 CoreStatus ClusterCore::drain_node( ) {

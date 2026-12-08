@@ -24,7 +24,7 @@
 
 namespace patchbay::transport {
 
-inline constexpr std::uint32_t PEER_CONTROL_PROTOCOL_VERSION = 1;
+inline constexpr std::uint32_t PEER_CONTROL_PROTOCOL_VERSION = 2;
 
 /* encode the local process identity used in peer requests and replies. */
 [[nodiscard]] inline v1::PeerIdentity encode_peer_identity(

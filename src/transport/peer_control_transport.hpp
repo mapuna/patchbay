@@ -62,9 +62,16 @@ public:
         PeerTrust expected, const PeerTlsMaterial& tls,
         std::chrono::milliseconds             rpc_timeout,
         const std::optional<NodeIncarnation>& replica = std::nullopt);
+    PeerControlClient(
+        const std::string& endpoint, const NodeRegistration& local,
+        PeerTrust                                        expected,
+        const std::shared_ptr<grpc::ChannelCredentials>& credentials,
+        std::chrono::milliseconds                        rpc_timeout,
+        const std::optional<NodeIncarnation>& replica = std::nullopt);
 
     /* report the verified peer's claim for the membership layer to consider. */
-    [[nodiscard]] std::optional<NodeIncarnation> hello( ) const;
+    [[nodiscard]] std::optional<NodeIncarnation>           hello( ) const;
+    [[nodiscard]] std::optional<v1::ClusterBootstrapReply> bootstrap( ) const;
 
     /* report only a verified booking result. an empty result is unresolved. */
     [[nodiscard]] std::optional<SessionBookingReply> reserve(

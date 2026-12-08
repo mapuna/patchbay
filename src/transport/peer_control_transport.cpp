@@ -1,7 +1,8 @@
 /*
  * open peer control connections with mutual tls. send discovery, booking,
  * and load calls with deadlines. verify each responder before accepting its
- * claims. reject a booking reply for a different key or process and leave a
+ * claims, including startup configuration from a pinned seed. reject a
+ * booking reply for a different key or process and leave a
  * failed or interrupted call unresolved for the authority to reconcile.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
@@ -51,18 +52,31 @@ PeerControlClient::PeerControlClient(
     PeerTrust expected, const PeerTlsMaterial& tls,
     std::chrono::milliseconds             rpc_timeout,
     const std::optional<NodeIncarnation>& replica)
+    : PeerControlClient(endpoint, local, std::move(expected),
+                        make_peer_tls_credentials(tls).dialer, rpc_timeout,
+                        replica) {}
+
+PeerControlClient::PeerControlClient(
+    const std::string& endpoint, const NodeRegistration& local,
+    PeerTrust                                        expected,
+    const std::shared_ptr<grpc::ChannelCredentials>& credentials,
+    std::chrono::milliseconds                        rpc_timeout,
+    const std::optional<NodeIncarnation>&            replica)
     : local_identity(encode_peer_identity(local)),
       authority_identity(encode_peer_identity(local, replica)),
       peer(std::move(expected)),
       timeout(rpc_timeout) {
-    if (endpoint.empty( ) || timeout <= std::chrono::milliseconds::zero( ) ||
+    if (endpoint.empty( ) || !credentials ||
+        timeout <= std::chrono::milliseconds::zero( ) ||
         peer.node_id.value.empty( ) || peer.certificate_dns.empty( ) ||
         peer.cluster_id != local.cluster_id || peer.mode != local.mode) {
         throw std::invalid_argument(
             "invalid peer control dialer configuration");
     }
+    grpc::ChannelArguments arguments;
+    arguments.SetSslTargetNameOverride(peer.certificate_dns);
     stub = v1::PeerControl::NewStub(
-        grpc::CreateChannel(endpoint, make_peer_tls_credentials(tls).dialer));
+        grpc::CreateCustomChannel(endpoint, credentials, arguments));
 }
 
 void PeerControlClient::set_deadline(grpc::ClientContext& context) const {
@@ -88,6 +102,27 @@ std::optional<NodeIncarnation> PeerControlClient::hello( ) const {
     }
     return NodeIncarnation{.value =
                                response.responder( ).process( ).incarnation( )};
+}
+
+std::optional<v1::ClusterBootstrapReply> PeerControlClient::bootstrap( ) const {
+    grpc::ClientContext context;
+    set_deadline(context);
+    v1::HelloRequest request;
+    *request.mutable_caller( ) = local_identity;
+    request.set_expected_node_id(peer.node_id.value);
+    v1::ClusterBootstrapReply response;
+    if (!stub->Bootstrap(&context, request, &response).ok( )) {
+        return std::nullopt;
+    }
+    const auto AUTH = context.auth_context( );
+    if (!AUTH ||
+        verify_hello_peer(*AUTH, response.responder( ), peer) !=
+            PeerIdentityStatus::VERIFIED ||
+        response.caller_endpoint( ).node_id( ) !=
+            local_identity.process( ).node_id( )) {
+        return std::nullopt;
+    }
+    return response;
 }
 
 bool PeerControlClient::key_targets_peer(

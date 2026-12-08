@@ -2,7 +2,9 @@
 
 Patchbay requires CMake 3.20 or newer and a C++20 compiler and standard library. The default core build needs only the platform toolchain. [CMake downloads](https://cmake.org/download/)
 
-Patchbay 0.2.1 targets Linux. The Windows and macOS toolchain notes cover future release qualification.
+The telemetry example models two workers in one process, so it uses the core build. The chat example sends data between separate processes, so it also needs the cluster component. CMake installs the headers, compiled libraries, and package metadata that the examples use in their separate builds. [Build and Examples](GUIDE.md#build-and-examples)
+
+Patchbay 0.3.0 targets Linux. The Windows and macOS toolchain notes cover future release qualification.
 
 | Platform | Tools to Install | Verification |
 | --- | --- | --- |
@@ -23,6 +25,8 @@ cmake --install build --config Release --prefix build/install
 ## Transport Dependencies
 
 The optional peer transport and standalone probes require gRPC C++ 1.84 or later, the Protobuf C++ library and `protoc`, and `grpc_cpp_plugin`. Install the code generators with their corresponding libraries. The Linux container tests also use the OpenSSL 3 command-line tool. Use a separate build directory for each dependency mode.
+
+An admission request carries fields such as a session ID and a destination incarnation. The `.proto` file describes those fields. `protoc` generates the message classes, `grpc_cpp_plugin` generates the client and server interfaces, and the gRPC library carries their calls. The generated files live in the build directory. [Peer Transport](GUIDE.md#peer-transport)
 
 To build the transport with the main project, configure from the repository root with `-S .` and `-DPATCHBAY_BUILD_TRANSPORT=ON`. For a manifest build of the main project, also set `VCPKG_MANIFEST_DIR` to the absolute path to `tests/transport`.
 

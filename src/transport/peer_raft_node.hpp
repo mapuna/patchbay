@@ -36,6 +36,7 @@ struct PeerRaftOptions {
         CoreOptions::DEFAULT_RESERVATION_LIFETIME;
     std::chrono::milliseconds      rpc_timeout = std::chrono::seconds(2);
     std::optional<NodeIncarnation> replica     = std::nullopt;
+    std::optional<v1::ClusterBootstrapReply> bootstrap = std::nullopt;
 };
 
 class PeerRaftNode {
@@ -63,6 +64,8 @@ public:
     [[nodiscard]] std::optional<v1::WorkerCommandResult> submit_worker(
         const v1::WorkerCommand& command);
     [[nodiscard]] bool       refresh_workers( );
+    [[nodiscard]] CoreUpdate enroll_worker(const PeerEndpoint& endpoint,
+                                           std::uint64_t expected_revision);
     [[nodiscard]] CoreStatus retire_failed_worker(const NodeId&          node,
                                                   const NodeIncarnation& failed,
                                                   std::string_view evidence);

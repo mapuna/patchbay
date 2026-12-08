@@ -4,6 +4,8 @@ The review began with the 0.1.0 baseline. Patchbay 0.2.0 includes the relay shut
 
 The cluster authenticates configured peers using mutual TLS 1.3 and checks the configured DNS name, cluster, mode, protocol version and process identity. Raft exchanges also check the configured voter and shard identities. The embedding application authenticates its clients, maps them to session identities, authorizes each source and representation, and protects any externally passed admission tickets. A ticket reserves capacity for a specific process and connection generation. Source access comes from the host's subscription policy. The chat example assumes trusted users and operators on a private application network.
 
+In the camera example, B's certificate identifies B to A, Alice's ticket holds a slot at B, and the application's subscription policy determines whether Alice may see blurred video, unblurred video, or either. Those checks happen when B connects to A, when Alice binds at B, and when the application authorizes the requested representation. [Peer Transport](GUIDE.md#peer-transport) · [Subscriptions and Relays](GUIDE.md#subscriptions-and-relays)
+
 ## Applied Hardening
 
 Receiving relay handles now check cluster lifetime before using cluster state. Shutdown invalidates that state under a lock shared by authorization checks. Subsequent reads return `UNAVAILABLE` with no payload, and the handle remains safe to close. Subscription changes also check that the ticket is currently bound before copying the requested targets. The code checks the binding again when committing the change so a concurrent close still wins.

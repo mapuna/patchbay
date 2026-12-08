@@ -33,6 +33,17 @@ struct ClusterEndpoint {
     std::optional<NodeIncarnation> voter_incarnation = std::nullopt;
 };
 
+struct ClusterSeed {
+    NodeId      node;
+    std::string address;
+    std::string certificate_dns;
+};
+
+struct ClusterWorkerEnrollment {
+    ClusterEndpoint endpoint;
+    std::uint64_t   revision = 0;
+};
+
 struct ClusterVoter {
     NodeId       node;
     std::int32_t id      = 0;
@@ -62,6 +73,8 @@ struct ClusterOptions {
         CoreOptions::DEFAULT_RESERVATION_LIFETIME;
     std::chrono::milliseconds rpc_timeout        = std::chrono::seconds(2);
     std::size_t               relay_queue_chunks = 32;
+    // enrolled workers can supply seeds in place of endpoints and shards.
+    std::vector<ClusterSeed> seeds;
 };
 
 /* the three strings contain pem data. */
@@ -173,6 +186,11 @@ public:
     [[nodiscard]] CoreStatus join_node( );
     [[nodiscard]] CoreStatus drain_node( );
     [[nodiscard]] CoreStatus leave_node( );
+    /* enroll on the shard zero leader. zero creates the first endpoint. */
+    [[nodiscard]] CoreUpdate enroll_worker(const ClusterEndpoint& endpoint,
+                                           std::uint64_t expected_revision);
+    [[nodiscard]] std::optional<ClusterWorkerEnrollment> read_worker_enrollment(
+        const NodeId& node) const;
     /* the shard zero leader records the host's confirmation of process exit. */
     [[nodiscard]] CoreStatus retire_failed_worker(const NodeId&          node,
                                                   const NodeIncarnation& failed,

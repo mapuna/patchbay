@@ -1,8 +1,9 @@
 /*
- * retain the bootstrap endpoints and apply committed worker membership in
- * revision order. discovery reads the configured identity before membership
- * accepts a process. other operations use the exact accepted incarnation.
- * remember retired incarnations so a delayed decision cannot reactivate one.
+ * seed the roster with bootstrap endpoints and apply committed enrollment
+ * and process records. check endpoint revisions before replacing an address
+ * and keep the certificate name bound to the stable node id. discovery
+ * reads that identity before membership accepts a process. other operations
+ * use the exact accepted incarnation, and retired incarnations stay retired.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -11,6 +12,7 @@
 #ifndef PATCHBAY_TRANSPORT_PEER_MEMBERSHIP_HPP
 #define PATCHBAY_TRANSPORT_PEER_MEMBERSHIP_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -20,6 +22,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,6 +33,33 @@ struct PeerEndpoint {
     std::string address;
     std::string certificate_dns;
 };
+
+/* keep address and certificate fields printable on the wire. */
+[[nodiscard]] inline bool valid_peer_endpoint(std::string_view node,
+                                              std::string_view address,
+                                              std::string_view certificate) {
+    const auto PRINTABLE = [](char character) {
+        return character > ' ' && character <= '~';
+    };
+    return !node.empty( ) && !address.empty( ) && !certificate.empty( ) &&
+           certificate != "." &&
+           certificate.find('*') == std::string_view::npos &&
+           std::ranges::all_of(address, PRINTABLE) &&
+           std::ranges::all_of(certificate, PRINTABLE);
+}
+
+/* ignore ascii case and a trailing dot when checking uniqueness. */
+[[nodiscard]] inline std::string peer_certificate_key(std::string name) {
+    if (name.ends_with('.')) {
+        name.pop_back( );
+    }
+    for (auto& character : name) {
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character - 'A' + 'a');
+        }
+    }
+    return name;
+}
 
 enum class PeerWorkerState : std::uint8_t { ACTIVE, DRAINING, LEFT };
 
@@ -47,24 +77,48 @@ struct PeerWorker {
 
 struct PeerMember {
     PeerEndpoint              endpoint;
-    std::optional<PeerWorker> worker = std::nullopt;
+    std::optional<PeerWorker> worker            = std::nullopt;
+    std::uint64_t             endpoint_revision = 0;
 };
 
 class PeerMembership {
 public:
     explicit PeerMembership(std::span<const PeerEndpoint> endpoints) {
-        std::set<std::string> names;
         for (const auto& endpoint : endpoints) {
-            if (endpoint.node.value.empty( ) || endpoint.address.empty( ) ||
-                endpoint.certificate_dns.empty( ) ||
-                !names.insert(endpoint.certificate_dns).second ||
-                !members
-                     .try_emplace(endpoint.node, Member{.endpoint = endpoint})
-                     .second) {
+            if (!valid_endpoint(endpoint) ||
+                insert_endpoint(endpoint, 0) != CoreStatus::APPLIED) {
                 throw std::invalid_argument(
                     "invalid or duplicate peer endpoint");
             }
         }
+    }
+
+    /* apply an enrollment without changing the worker's process state. */
+    [[nodiscard]] CoreStatus apply_endpoint(const PeerEndpoint& endpoint,
+                                            std::uint64_t       revision) {
+        if (revision == 0 || !valid_endpoint(endpoint)) {
+            return CoreStatus::INVALID;
+        }
+        const std::scoped_lock LOCK(mutex);
+        const auto             POSITION = members.find(endpoint.node);
+        if (POSITION == members.end( )) {
+            return insert_endpoint(endpoint, revision);
+        }
+        auto& member = POSITION->second;
+        if (revision < member.endpoint_revision) {
+            return CoreStatus::STALE_REVISION;
+        }
+        if (endpoint.certificate_dns != member.endpoint.certificate_dns) {
+            return CoreStatus::CONFLICT;
+        }
+        if (revision == member.endpoint_revision) {
+            return endpoint.address == member.endpoint.address
+                       ? CoreStatus::UNCHANGED
+                       : CoreStatus::CONFLICT;
+        }
+        member.endpoint.address  = endpoint.address;
+        member.endpoint_revision = revision;
+        return CoreStatus::APPLIED;
     }
 
     [[nodiscard]] std::optional<PeerMember> find(const NodeId& node) const {
@@ -73,8 +127,26 @@ public:
         if (POSITION == members.end( )) {
             return std::nullopt;
         }
-        return PeerMember{.endpoint = POSITION->second.endpoint,
-                          .worker   = POSITION->second.worker};
+        return PeerMember{
+            .endpoint          = POSITION->second.endpoint,
+            .worker            = POSITION->second.worker,
+            .endpoint_revision = POSITION->second.endpoint_revision};
+    }
+
+    /* check an operator proposal against the roster's certificate bindings. */
+    [[nodiscard]] CoreStatus check_endpoint(
+        const PeerEndpoint& endpoint) const {
+        if (!valid_endpoint(endpoint)) {
+            return CoreStatus::INVALID;
+        }
+        const auto NAME = peer_certificate_key(endpoint.certificate_dns);
+        const std::scoped_lock LOCK(mutex);
+        const auto             POSITION = members.find(endpoint.node);
+        const bool             CONFLICT = POSITION == members.end( )
+                                              ? certificate_names.contains(NAME)
+                                              : POSITION->second.endpoint.certificate_dns !=
+                                        endpoint.certificate_dns;
+        return CONFLICT ? CoreStatus::CONFLICT : CoreStatus::UNCHANGED;
     }
 
     [[nodiscard]] std::vector<std::pair<PeerEndpoint, PeerWorker>>
@@ -125,9 +197,40 @@ public:
 private:
     struct Member {
         PeerEndpoint              endpoint;
-        std::optional<PeerWorker> worker = std::nullopt;
+        std::uint64_t             endpoint_revision = 0;
+        std::optional<PeerWorker> worker            = std::nullopt;
         std::set<std::string>     retired;
     };
+
+    [[nodiscard]] static bool valid_endpoint(const PeerEndpoint& endpoint) {
+        return valid_peer_endpoint(endpoint.node.value, endpoint.address,
+                                   endpoint.certificate_dns);
+    }
+
+    [[nodiscard]] CoreStatus insert_endpoint(const PeerEndpoint& endpoint,
+                                             std::uint64_t       revision) {
+        auto certificate = peer_certificate_key(endpoint.certificate_dns);
+        const auto [NAME, INSERTED] =
+            certificate_names.insert(std::move(certificate));
+        if (!INSERTED) {
+            return CoreStatus::CONFLICT;
+        }
+        try {
+            if (members
+                    .try_emplace(endpoint.node,
+                                 Member{.endpoint          = endpoint,
+                                        .endpoint_revision = revision,
+                                        .retired           = {}})
+                    .second) {
+                return CoreStatus::APPLIED;
+            }
+        } catch (...) {
+            certificate_names.erase(NAME);
+            throw;
+        }
+        certificate_names.erase(NAME);
+        return CoreStatus::CONFLICT;
+    }
 
     [[nodiscard]] static bool valid_state(PeerWorkerState state) {
         return state == PeerWorkerState::ACTIVE ||
@@ -152,6 +255,7 @@ private:
 
     mutable std::mutex       mutex;
     std::map<NodeId, Member> members;
+    std::set<std::string>    certificate_names;
 };
 
 }  // namespace patchbay::transport

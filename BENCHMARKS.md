@@ -2,6 +2,8 @@
 
 The in-memory benchmark measures the cost of recording admission decisions. The cluster benchmark measures TCP admission and live text delivery through the example application, including gRPC and Raft where relevant. These are separate workloads with separate results. A binding in the first workload is a C++ object. In the second it corresponds to a live TCP connection.
 
+Think of Alice taking a slot on worker B. A **hold** test keeps Alice's slot and the other successful slots open as it measures admission. A **churn** test closes each binding after using it so the next admission can take its place. **p50** is the median time. **p99** is the time such that about 99 of every 100 sampled operations finish within it. **Peak RSS** is the high-water mark of resident memory for the process. [Placement and Admission](GUIDE.md#placement-and-admission) · [Testing and Measurements](GUIDE.md#testing-and-measurements)
+
 The baseline measurements used Patchbay 0.1.0 at `08f3976`. The follow-up compares that baseline with the changes included in 0.2.0. Measurements used one shared Linux x86-64 host with an Intel Core i7-10850H, 12 logical CPUs, about 31 GiB of RAM, and GCC 13 release builds. Cluster workers ran in separate Linux containers with independent state on tmpfs. This setup exercises connections, mutual TLS, Raft and SQLite code paths. Disk persistence under fsync on deployment storage, independent host CPU budgets, actual NIC bandwidth and cross-site latency were outside the measurements.
 
 ## In-Memory Admission

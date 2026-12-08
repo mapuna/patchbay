@@ -3,6 +3,8 @@
  * stream relays, and session shard replication. use the original booking
  * key for retries. identify both processes and the current stream when
  * opening a relay. carry voter ids and log positions on raft exchanges.
+ * record operator enrollment under a stable node id. let an authenticated
+ * seed return the fixed shard map and the caller's committed endpoint.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -27,7 +29,7 @@ message NodeProcess {
 message PeerIdentity {
     bytes            cluster_id = 1;
     CoordinationMode mode       = 2;
-    // the initial supported version is 1. zero is invalid.
+    // the supported version is 2. zero is invalid.
     uint32      protocol_version = 3;
     NodeProcess process          = 4;
 }
@@ -39,6 +41,24 @@ message HelloRequest {
 }
 
 message HelloResponse { PeerIdentity responder = 1; }
+
+message ClusterBootstrapReply {
+    message Endpoint {
+        WorkerEndpoint endpoint          = 1;
+        optional bytes voter_incarnation = 2;
+    }
+    message Replica {
+        bytes node_id  = 1;
+        int32 voter_id = 2;
+        bool  standby  = 3;
+    }
+    message Shard { repeated Replica replicas = 1; }
+
+    PeerIdentity      responder       = 1;
+    repeated Endpoint endpoints       = 2;
+    repeated Shard    shards          = 3;
+    WorkerEndpoint    caller_endpoint = 4;
+}
 
 message ReservationKey {
     bytes session_id = 1;
@@ -126,6 +146,9 @@ service PeerControl {
     // identify the peer on an authenticated connection without granting roles.
     rpc Hello(HelloRequest) returns (HelloResponse);
 
+    // return worker startup configuration after verifying committed enrollment.
+    rpc Bootstrap(HelloRequest) returns (ClusterBootstrapReply);
+
     // verify that the caller may dispatch this committed booking before
     // reserving at its exact destination. a replay keeps the original key
     // and the deadline set by the destination's local clock.
@@ -207,28 +230,49 @@ enum WorkerStatus {
     WORKER_STATUS_LEFT = 3;
 }
 
+// the operator binds a stable node id to one tls dns identity. an address
+// change retains both values. each worker process supplies its own incarnation.
+message WorkerEndpoint {
+    bytes  node_id         = 1;
+    string address         = 2;
+    string certificate_dns = 3;
+}
+
 message WorkerCommand {
+    message Enroll {
+        WorkerEndpoint endpoint = 1;
+        // require zero for initial enrollment and the last enrollment record's
+        // revision for an address change.
+        optional uint64 expected_revision = 2;
+    }
+
     NodeProcess process = 1;
-    oneof action {
-        uint64 read_after = 2;
-        bool join = 3;
-        bool drain = 4;
-        bool leave = 5;
-        bytes retire_failed_evidence = 6;
+    oneof       action {
+        uint64 read_after             = 2;
+        bool   join                   = 3;
+        bool   drain                  = 4;
+        bool   leave                  = 5;
+        bytes  retire_failed_evidence = 6;
+        // accept only from the operator through the local shard-zero authority.
+        Enroll enroll = 7;
     }
 }
 
 message WorkerRecord {
-    NodeProcess process = 1;
-    uint64 revision = 2;
-    WorkerStatus status = 3;
+    NodeProcess    process          = 1;
+    uint64         revision         = 2;
+    WorkerStatus   status           = 3;
     optional bytes failure_evidence = 4;
+    // an enrollment record uses this endpoint and the directory revision.
+    // process, status, and failure evidence describe worker lifecycle records.
+    WorkerEndpoint endpoint = 5;
 }
 
 message WorkerCommandResult {
-    uint32 status = 1;
-    uint64 cursor = 2;
-    repeated WorkerRecord changes = 3;
+    uint32                status            = 1;
+    uint64                cursor            = 2;
+    repeated WorkerRecord changes           = 3;
+    optional uint64       endpoint_revision = 4;
 }
 
 message AuthoritySnapshot {

@@ -3,6 +3,8 @@
  * requests on the existing peer connection without blocking the sender's
  * raft lock. apply authority commands on the shard leader and catch up
  * prepared standby replicas before they take part in voting.
+ * apply committed worker endpoints before their lifecycle records and use
+ * shard zero to confirm membership before sharing startup configuration.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -32,6 +34,7 @@
 #include "nuraft_booking_machine.hpp"
 #include "peer_session_admission.hpp"
 #include "raft_entry_wire.hpp"
+#include "worker_endpoint_wire.hpp"
 
 namespace patchbay::transport {
 namespace {
@@ -316,6 +319,10 @@ struct PeerRaftNode::State : nuraft::raft_server_handler {
                            const v1::BookingCommand& command) {
                         return local_submit(shard, command);
                     },
+                .bootstrap =
+                    [this](const NodeId& node) {
+                        return bootstrap_worker(node);
+                    },
             });
         nuraft::asio_service::options timer_options;
         timer_options.thread_pool_size_ = 2;
@@ -325,6 +332,7 @@ struct PeerRaftNode::State : nuraft::raft_server_handler {
                  ++index) {
                 start_replica(index);
             }
+            ready = true;
         } catch (...) {
             stop( );
             throw;
@@ -351,7 +359,7 @@ struct PeerRaftNode::State : nuraft::raft_server_handler {
 
     [[nodiscard]] std::optional<v1::BookingCommandResult> route_shard(
         std::size_t shard, const v1::BookingCommand& command) {
-        if (stopping || shard >= options.shards->size( )) {
+        if (!ready || stopping || shard >= options.shards->size( )) {
             return std::nullopt;
         }
         if (auto result = local_submit(shard, command)) {
@@ -368,6 +376,75 @@ struct PeerRaftNode::State : nuraft::raft_server_handler {
         return std::nullopt;
     }
 
+    [[nodiscard]] std::optional<v1::WorkerCommandResult> submit_worker(
+        const v1::WorkerCommand& command) {
+        v1::BookingCommand envelope;
+        *envelope.mutable_worker( ) = command;
+        auto result                 = route_shard(0, envelope);
+        return result && result->has_worker( )
+                   ? std::optional{std::move(*result->mutable_worker( ))}
+                   : std::nullopt;
+    }
+
+    [[nodiscard]] bool refresh_workers( ) {
+        const std::scoped_lock LOCK(worker_updates);
+        v1::WorkerCommand      command;
+        while (ready && !stopping) {
+            command.set_read_after(worker_cursor);
+            const auto RESULT = submit_worker(command);
+            if (!RESULT || RESULT->status( ) != static_cast<std::uint32_t>(
+                                                    CoreStatus::UNCHANGED)) {
+                return false;
+            }
+            for (const auto& entry : RESULT->changes( )) {
+                if (entry.revision( ) != worker_cursor + 1) {
+                    return false;
+                }
+                const auto STATUS = apply_worker_record(entry);
+                if (STATUS != CoreStatus::APPLIED &&
+                    STATUS != CoreStatus::UNCHANGED) {
+                    return false;
+                }
+                worker_cursor = entry.revision( );
+            }
+            if (RESULT->cursor( ) != worker_cursor) {
+                return false;
+            }
+            if (RESULT->changes( ).empty( )) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] CoreUpdate enroll_worker(
+        const PeerEndpoint& endpoint, std::uint64_t expected_revision) const {
+        const auto PIN = control->check_worker_endpoint(endpoint);
+        if (PIN != CoreStatus::UNCHANGED) {
+            return {.status = PIN};
+        }
+        auto                  wire = encode_worker_endpoint(endpoint);
+        constexpr std::size_t MAX_ENDPOINT_BYTES = 1024;
+        if (wire.ByteSizeLong( ) > MAX_ENDPOINT_BYTES) {
+            return {.status = CoreStatus::INVALID};
+        }
+        const auto LEADER = confirmed_leader(0);
+        if (!LEADER) {
+            return {.status = CoreStatus::UNAVAILABLE};
+        }
+        v1::BookingCommand envelope;
+        auto& enrollment = *envelope.mutable_worker( )->mutable_enroll( );
+        *enrollment.mutable_endpoint( ) = std::move(wire);
+        enrollment.set_expected_revision(expected_revision);
+        const auto RESULT = submit_booking_command(*LEADER, envelope);
+        if (!RESULT || !RESULT->has_worker( )) {
+            return {.status = CoreStatus::OUTCOME_UNKNOWN};
+        }
+        const auto& worker = RESULT->worker( );
+        return {.status   = static_cast<CoreStatus>(worker.status( )),
+                .revision = worker.endpoint_revision( )};
+    }
+
     [[nodiscard]] CoreStatus retire_failed_worker(const NodeId&          node,
                                                   const NodeIncarnation& failed,
                                                   std::string_view evidence) {
@@ -380,7 +457,7 @@ struct PeerRaftNode::State : nuraft::raft_server_handler {
             return CoreStatus::INVALID;
         }
         const auto LOCAL = replicas.find(0);
-        if (stopping || LOCAL == replicas.end( ) ||
+        if (!ready || stopping || LOCAL == replicas.end( ) ||
             !LOCAL->second->is_leader( ) || !control->local_is_voter( )) {
             return CoreStatus::UNAVAILABLE;
         }
@@ -429,6 +506,7 @@ struct PeerRaftNode::State : nuraft::raft_server_handler {
     RaftSendQueue                                   sends;
     ptr<nuraft::asio_service>                       scheduler;
     std::map<std::size_t, ptr<nuraft::raft_server>> replicas;
+    std::atomic<bool>                               ready{false};
     std::atomic<bool>                               stopping{false};
     std::unique_ptr<PeerControlNode>                control;
     std::mutex                                      worker_updates;
@@ -436,6 +514,52 @@ struct PeerRaftNode::State : nuraft::raft_server_handler {
     std::mutex                                      configuration_changes;
 
 private:
+    [[nodiscard]] CoreStatus apply_worker_record(
+        const v1::WorkerRecord& entry) const {
+        if (entry.has_endpoint( )) {
+            if (entry.has_process( ) || entry.has_failure_evidence( ) ||
+                entry.status( ) != v1::WORKER_STATUS_UNSPECIFIED) {
+                return CoreStatus::INVALID;
+            }
+            return control->apply_worker_endpoint(
+                decode_worker_endpoint(entry.endpoint( )), entry.revision( ));
+        }
+        auto worker = PeerWorkerState::LEFT;
+        switch (entry.status( )) {
+            case v1::WORKER_STATUS_ACTIVE:
+                worker = PeerWorkerState::ACTIVE;
+                break;
+            case v1::WORKER_STATUS_DRAINING:
+                worker = PeerWorkerState::DRAINING;
+                break;
+            case v1::WORKER_STATUS_LEFT:
+                break;
+            default:
+                return CoreStatus::INVALID;
+        }
+        return control->apply_worker(
+            NodeId{.value = entry.process( ).node_id( )},
+            PeerWorker{
+                .incarnation = {.value = entry.process( ).incarnation( )},
+                .revision    = entry.revision( ),
+                .state       = worker});
+    }
+
+    [[nodiscard]] std::optional<v1::ClusterBootstrapReply> bootstrap_worker(
+        const NodeId& node) {
+        if (!options.bootstrap || !refresh_workers( )) {
+            return std::nullopt;
+        }
+        const auto MEMBER = control->member(node);
+        if (!MEMBER || MEMBER->endpoint_revision == 0) {
+            return std::nullopt;
+        }
+        auto response = *options.bootstrap;
+        *response.mutable_caller_endpoint( ) =
+            encode_worker_endpoint(MEMBER->endpoint);
+        return response;
+    }
+
     void start_replica(std::size_t shard) {
         const auto VOTERS = options.shards->voters(shard);
         const auto LOCAL  = std::ranges::find(VOTERS, options.node.node_id,
@@ -505,11 +629,12 @@ private:
         }
         sends.close( );
         scheduler->stop( );
+        control->shutdown( );
     }
 
     [[nodiscard]] std::optional<v1::BookingCommandResult> local_submit(
         std::uint64_t shard, const v1::BookingCommand& command) const {
-        if (stopping || !control->local_is_voter( ) ||
+        if (!ready || stopping || !control->local_is_voter( ) ||
             !std::in_range<std::size_t>(shard)) {
             return std::nullopt;
         }
@@ -523,7 +648,8 @@ private:
 
     [[nodiscard]] std::optional<v1::RaftExchangeReply> exchange(
         const v1::RaftExchange& request) const {
-        if (stopping || !std::in_range<std::size_t>(request.shard( )) ||
+        if (!ready || stopping ||
+            !std::in_range<std::size_t>(request.shard( )) ||
             !shard_request(request.kind( ))) {
             return std::nullopt;
         }
@@ -688,63 +814,14 @@ std::optional<v1::SourceCommandResult> PeerRaftNode::source_directory(
 
 std::optional<v1::WorkerCommandResult> PeerRaftNode::submit_worker(
     const v1::WorkerCommand& command) {
-    v1::BookingCommand envelope;
-    *envelope.mutable_worker( ) = command;
-    auto result                 = state->route_shard(0, envelope);
-    return result && result->has_worker( )
-               ? std::optional{std::move(*result->mutable_worker( ))}
-               : std::nullopt;
+    return state->submit_worker(command);
 }
 
-bool PeerRaftNode::refresh_workers( ) {
-    const std::scoped_lock LOCK(state->worker_updates);
-    v1::WorkerCommand      command;
-    while (!state->stopping) {
-        command.set_read_after(state->worker_cursor);
-        const auto RESULT = submit_worker(command);
-        if (!RESULT || RESULT->status( ) !=
-                           static_cast<std::uint32_t>(CoreStatus::UNCHANGED)) {
-            return false;
-        }
-        for (const auto& entry : RESULT->changes( )) {
-            auto worker = PeerWorkerState::LEFT;
-            switch (entry.status( )) {
-                case v1::WORKER_STATUS_ACTIVE:
-                    worker = PeerWorkerState::ACTIVE;
-                    break;
-                case v1::WORKER_STATUS_DRAINING:
-                    worker = PeerWorkerState::DRAINING;
-                    break;
-                case v1::WORKER_STATUS_LEFT:
-                    worker = PeerWorkerState::LEFT;
-                    break;
-                default:
-                    return false;
-            }
-            if (entry.revision( ) != state->worker_cursor + 1) {
-                return false;
-            }
-            const auto STATUS = state->control->apply_worker(
-                NodeId{.value = entry.process( ).node_id( )},
-                PeerWorker{.incarnation =
-                               NodeIncarnation{
-                                   .value = entry.process( ).incarnation( )},
-                           .revision = entry.revision( ),
-                           .state    = worker});
-            if (STATUS != CoreStatus::APPLIED &&
-                STATUS != CoreStatus::UNCHANGED) {
-                return false;
-            }
-            state->worker_cursor = entry.revision( );
-        }
-        if (RESULT->cursor( ) != state->worker_cursor) {
-            return false;
-        }
-        if (RESULT->changes( ).empty( )) {
-            return true;
-        }
-    }
-    return false;
+bool PeerRaftNode::refresh_workers( ) { return state->refresh_workers( ); }
+
+CoreUpdate PeerRaftNode::enroll_worker(const PeerEndpoint& endpoint,
+                                       std::uint64_t       expected_revision) {
+    return state->enroll_worker(endpoint, expected_revision);
 }
 
 CoreStatus PeerRaftNode::retire_failed_worker(const NodeId&          node,

@@ -77,6 +77,7 @@ def generate(output: Path, binary: str) -> None:
             ("raft-delta", "root", "serverAuth,clientAuth", "DNS:raft-delta"),
             ("raft-ingress", "root", "serverAuth,clientAuth", "DNS:raft-ingress"),
             ("raft-restart", "root", "serverAuth,clientAuth", "DNS:raft-restart"),
+            ("raft-enrolled", "root", "serverAuth,clientAuth", "DNS:raft-enrolled"),
         )
         for serial, (name, issuer, usage, san) in enumerate(fixtures, start=1):
             extensions = directory / f"{name}.ext"

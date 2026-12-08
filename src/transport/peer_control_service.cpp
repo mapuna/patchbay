@@ -1,5 +1,9 @@
 /*
  * dispatch voter exchanges and booking submissions to the local shard.
+ * reserve worker enrollment and failed-worker retirement for the local
+ * authority host.
+ * disclose startup configuration only to the authenticated worker named in
+ * the request after the authority confirms its enrollment.
  * serve an existing representation to a current receiver by sending its
  * relay identity before any payload. pull one chunk at a time and stop
  * when the receiver cancels or the route ceases to be current.
@@ -60,11 +64,44 @@ grpc::Status PeerControlService::ExchangeRaft(grpc::ServerContext*    context,
     }
 }
 
+grpc::Status PeerControlService::Bootstrap(
+    grpc::ServerContext* context, const v1::HelloRequest* request,
+    v1::ClusterBootstrapReply* response) {
+    try {
+        auto status =
+            verify_caller(*context, request->caller( ), IdentityUse::DISCOVERY);
+        if (!status.ok( )) {
+            return status;
+        }
+        if (request->expected_node_id( ) != responder.process( ).node_id( )) {
+            return {grpc::StatusCode::FAILED_PRECONDITION,
+                    "unexpected seed node"};
+        }
+        const NodeId CALLER{.value = request->caller( ).process( ).node_id( )};
+        auto         result = access.authority.bootstrap
+                                  ? access.authority.bootstrap(CALLER)
+                                  : std::nullopt;
+        if (!result) {
+            return {grpc::StatusCode::UNAVAILABLE,
+                    "worker bootstrap unavailable"};
+        }
+        *result->mutable_responder( ) = responder;
+        *response                     = std::move(*result);
+        return grpc::Status::OK;
+    } catch (...) {
+        return {grpc::StatusCode::INTERNAL, "worker bootstrap failed"};
+    }
+}
+
 grpc::Status PeerControlService::SubmitBooking(
     grpc::ServerContext* context, const v1::BookingSubmission* request,
     v1::BookingSubmissionReply* response) {
     try {
         const auto& worker = request->command( ).worker( );
+        if (worker.has_enroll( )) {
+            return {grpc::StatusCode::FAILED_PRECONDITION,
+                    "worker enrollment requires a local authority host"};
+        }
         if (worker.has_retire_failed_evidence( )) {
             return {grpc::StatusCode::FAILED_PRECONDITION,
                     "worker recovery requires a local authority host"};
