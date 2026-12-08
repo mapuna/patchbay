@@ -1,0 +1,13 @@
+# assign only ipv6 addresses on the demo's application and authority networks.
+# apply this file after the base compose file for an ipv6-only deployment.
+#
+# Author: Anupam Gupta <mapuna@gmail.com>
+# Copyright: Anupam Gupta <mapuna@gmail.com>
+
+networks:
+  application:
+    enable_ipv4: false
+    enable_ipv6: true
+  authority:
+    enable_ipv4: false
+    enable_ipv6: true

@@ -8,7 +8,7 @@ Copyright: Anupam Gupta <mapuna@gmail.com>
 ]]
 
 cmake_minimum_required(VERSION 3.20)
-project(patchbay_chat VERSION 0.3.0 LANGUAGES CXX)
+project(patchbay_chat VERSION 0.4.0 LANGUAGES CXX)
 
 find_package(patchbay "${PROJECT_VERSION}" EXACT CONFIG REQUIRED COMPONENTS cluster)
 

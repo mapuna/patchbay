@@ -4,7 +4,7 @@ Patchbay requires CMake 3.20 or newer and a C++20 compiler and standard library.
 
 The telemetry example models two workers in one process, so it uses the core build. The chat example sends data between separate processes, so it also needs the cluster component. CMake installs the headers, compiled libraries, and package metadata that the examples use in their separate builds. [Build and Examples](GUIDE.md#build-and-examples)
 
-Patchbay 0.3.0 targets Linux. The Windows and macOS toolchain notes cover future release qualification.
+Patchbay 0.4.0 targets Linux. The Windows and macOS toolchain notes cover future release qualification.
 
 | Platform | Tools to Install | Verification |
 | --- | --- | --- |

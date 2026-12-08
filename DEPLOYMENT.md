@@ -14,6 +14,8 @@ In the camera example, A needs a route to the camera, B needs a route to A's pee
 
 The majority is `floor(V / 2) + 1` for a shard with `V` voting replicas. Three voters on three hosts can lose one voter and keep a majority. Two voters need both hosts. Use the worker and voter membership APIs when a running cluster needs to change. [Voter replacement](README.md#voter-replacement)
 
+For IPv6, a listener or dial address can use a bracketed literal such as `[fd42:20::11]:9120`. Keep the peer's `certificate_dns` set to its certificate name when advertising an IP literal. A hostname can resolve through an A record, an AAAA record, or both. Each advertised address must lead to the same peer from every network that uses it. The host application's own sockets must also support the IP families used by its clients and origins. [Chat IPv4 and IPv6 setup](examples/chat/README.md#lan-addresses-and-ports)
+
 ## Seed-Based Worker Startup
 
 Suppose C joins after A and B are already running. The operator provisions C with its own TLS certificate and key, then calls `enroll_worker` on the shard-zero leader with C's node ID, certificate DNS name, and dial address. The authorized application passes `0` as the expected revision for C's first enrollment. It retains the resulting revision for any later address change.

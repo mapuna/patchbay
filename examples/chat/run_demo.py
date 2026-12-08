@@ -139,8 +139,8 @@ class Wire:
 
 
 class Demo:
-    def __init__(self, binary, directory, mode):
-        self.project = f"chat-{mode}-{directory.name.rsplit('-', 1)[-1]}"
+    def __init__(self, binary, directory, mode, ip_family):
+        self.project = f"chat-{mode}-{ip_family}-{directory.name.rsplit('-', 1)[-1]}"
         self.compose = [
             "docker",
             "compose",
@@ -149,6 +149,8 @@ class Demo:
             "-p",
             self.project,
         ]
+        if ip_family == "ipv6":
+            self.compose.extend(("-f", str(HERE / "compose.ipv6.yaml")))
         if mode == "solo":
             self.compose.extend(("--profile", "solo"))
         self.env = os.environ | {
@@ -156,6 +158,10 @@ class Demo:
             "CHAT_CERTS": str(directory),
             "CHAT_UID": f"{os.getuid()}:{os.getgid()}",
             "CHAT_MODE": "coordinator" if mode == "solo" else mode,
+            "CHAT_IPV6": "true" if ip_family == "dual" else "false",
+            "CHAT_PUBLISH_ADDRESS": "[::1]" if ip_family == "ipv6" else "127.0.0.1",
+            # exercise both host address families in the dual-stack run.
+            "CHAT_ORIGIN_PUBLISH_ADDRESS": "127.0.0.1" if ip_family == "ipv4" else "[::1]",
         }
         self.endpoints = {}
 
@@ -179,7 +185,8 @@ class Demo:
         for name in ("origin", *nodes):
             port = 9100 if name == "origin" else 9110
             assigned = self.command("port", name, str(port)).strip()
-            self.endpoints[name] = ("127.0.0.1", int(assigned.rsplit(":", 1)[1]))
+            host, port = assigned.rsplit(":", 1)
+            self.endpoints[name] = (host.strip("[]"), int(port))
         for name in nodes:
             wait_for(
                 lambda name=name: self.request(name, "PING")[0] == "READY",
@@ -226,7 +233,7 @@ class Demo:
             return reply if reply[0] == "TICKET" else None
 
         offer = wait_for(ticket, f"could not admit {name} through {worker}")
-        destination = offer[1].split(":")[0]
+        destination = offer[1].rsplit(":", 1)[0]
         assert destination == worker
         viewer = stack.enter_context(Wire(self.endpoints[destination]))
         viewer.send("BIND", *offer[2:])
@@ -387,6 +394,10 @@ def main():
     parser.add_argument(
         "--mode", choices=("solo", "coordinator", "peer"), action="append"
     )
+    parser.add_argument(
+        "--ip-family", choices=("ipv4", "ipv6", "dual"), action="append",
+        help="test one or more network configurations (default: ipv4)",
+    )
     options = parser.parse_args()
     if options.certs is not None:
         options.certs.mkdir(mode=0o700)
@@ -400,12 +411,13 @@ def main():
         for name in ("chat-origin", "chat-node", "chat")
     ):
         parser.error("--bin must contain the three built chat executables")
-    for mode in options.mode or ("solo", "coordinator", "peer"):
-        with tempfile.TemporaryDirectory(prefix="chat-certs-") as directory:
-            certificates(Path(directory))
-            with Demo(binary, Path(directory), mode) as demo:
-                (terminal_demo if mode == "solo" else cluster_demo)(demo)
-        print(f"{mode} chat passed", flush=True)
+    for ip_family in options.ip_family or ("ipv4",):
+        for mode in options.mode or ("solo", "coordinator", "peer"):
+            with tempfile.TemporaryDirectory(prefix="chat-certs-") as directory:
+                certificates(Path(directory))
+                with Demo(binary, Path(directory), mode, ip_family) as demo:
+                    (terminal_demo if mode == "solo" else cluster_demo)(demo)
+            print(f"{mode} chat over {ip_family} passed", flush=True)
 
 
 if __name__ == "__main__":

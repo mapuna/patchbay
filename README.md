@@ -68,7 +68,7 @@ A load balancer can spread connections, a broker can fan out messages, and a con
 | Where to serve a client or sink | Applies eligibility and capacity, reserves a destination slot, and binds it once for that session generation. | Authenticates the client, directs or proxies it to the destination, and runs the socket or job. |
 | How to forward a stream | Resolves local and remote routes. Compatible viewers on one worker can share one peer relay with bounded subscriber queues. | Authorizes each source and representation, supplies the payload reader, and sends the authorized output to the client. |
 
-Start with the in-memory core to integrate these lifecycles in one process. The Linux cluster component adds mutual TLS, gRPC control and relays, and replicated authority using NuRaft and SQLite. Coordinator mode uses one Raft group. Peer mode maps source and session keys to configured home shards, each with its own replicated authority. Both modes balance source counts and session counts. Bandwidth, transcoding cost, and client egress are outside the 0.3.0 placement policy.
+Start with the in-memory core to integrate these lifecycles in one process. The Linux cluster component adds mutual TLS, gRPC control and relays, and replicated authority using NuRaft and SQLite. Coordinator mode uses one Raft group. Peer mode maps source and session keys to configured home shards, each with its own replicated authority. Both modes balance source counts and session counts. Bandwidth, transcoding cost, and client egress are outside the 0.4.0 placement policy.
 
 Serving workers can join independently of each shard's voting membership. A replica may vote from bootstrap or through a committed membership change. This lets deployments add serving capacity while keeping the same quorum size.
 
@@ -84,7 +84,7 @@ Patchbay keeps one current authority grant per source. An isolated worker can st
 ### Standalone Examples
 
 - The sensor telemetry example assigns a temperature reader to one logical worker and runs a dashboard and CSV recorder on another. Run it in one process with the installed in-memory core. [Telemetry example](examples/telemetry/README.md)
-- The text chat uses the installed cluster package to show separate publisher and viewer placement, shared relays, reconnects, and source handoff in both cluster modes. [Chat example](examples/chat/README.md) · [Linux deployment](DEPLOYMENT.md)
+- The text chat uses the installed cluster package to show separate publisher and viewer placement, shared relays, reconnects, and source handoff in both cluster modes over IPv4 or IPv6. [Chat example](examples/chat/README.md) · [Linux deployment](DEPLOYMENT.md)
 
 ### Viewer Admission
 
@@ -238,7 +238,7 @@ Follow the Linux setup and install commands. [Build Dependencies](DEPENDENCIES.m
 Set `CMAKE_PREFIX_PATH` to the resulting install directory when configuring the host. The CMake target `patchbay::patchbay` links the static library, supplies the public include directory, and requires C++20 for code that uses it.
 
 ```cmake
-find_package(patchbay 0.3.0 EXACT CONFIG REQUIRED)
+find_package(patchbay 0.4.0 EXACT CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE patchbay::patchbay)
 ```
 
@@ -255,10 +255,10 @@ cmake --build build/probe-native --config Release
 
 Set `PATCHBAY_BUILD_PEER_RAFT=ON` to build and install the networked library. Hosts can use it through `<patchbay/cluster.hpp>` and select either startup mode through `ClusterOptions::local.mode`. The default build provides `patchbay::patchbay` and the in-memory API.
 
-Patchbay 0.3.0 targets Linux. Windows and macOS are deferred to a later release.
+Patchbay 0.4.0 targets Linux. Windows and macOS are deferred to a later release.
 
 ```cmake
-find_package(patchbay 0.3.0 EXACT CONFIG REQUIRED COMPONENTS cluster)
+find_package(patchbay 0.4.0 EXACT CONFIG REQUIRED COMPONENTS cluster)
 target_link_libraries(my_app PRIVATE patchbay::cluster)
 ```
 
@@ -334,6 +334,8 @@ The first milestone will use the telemetry example to exercise host-reported sou
 ## Versioning
 
 Patchbay uses `X.Y.Z`. Increment `X` for major refactors or changes to the library's design paradigm, `Y` for substantial feature enhancements within the existing design, and `Z` for hotfixes. Reset the lower components when a higher component advances.
+
+**0.4.0** adds IPv6 and dual-stack networking to the standalone chat example. The origin, worker, and terminal client accept IPv6 literals and DNS names. A worker may advertise a literal IPv6 peer address with a separate TLS certificate name. The Compose runner exercises IPv4-only, IPv6-only, and dual-stack networks. The cluster continues to use peer protocol `2`.
 
 **0.3.0** adds dynamic worker enrollment, startup through pinned seeds, and revisioned dial-address changes in both cluster modes. It uses peer protocol `2`, so upgrade every cluster process together. Reopen voter storage with its existing durable replica identity and shard configuration.
 

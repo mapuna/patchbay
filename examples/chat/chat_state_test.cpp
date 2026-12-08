@@ -1,7 +1,8 @@
 /*
  * exercise the chat host's bounded queue with a fast reader and a stalled
  * reader. also round-trip the exact viewer ticket and reject a frame that
- * contains a field separator or terminal control character.
+ * contains a field separator or terminal control character. check the
+ * endpoint syntax used by the chat sockets and the worker roster.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 
 #include "chat_feed.hpp"
+#include "chat_socket.hpp"
 #include "chat_wire.hpp"
 
 namespace {
@@ -69,9 +71,35 @@ void test_ticket( ) {
             "terminal control text passed validation");
 }
 
+void test_endpoints( ) {
+    const auto IPV4 = parse_tcp_endpoint("127.0.0.1:9110");
+    require(
+        IPV4.host == "127.0.0.1" && IPV4.port == "9110" && !IPV4.ipv6_literal,
+        "ipv4 endpoint changed");
+    const auto IPV6 = parse_tcp_endpoint("[fd42:20::11]:9120");
+    require(
+        IPV6.host == "fd42:20::11" && IPV6.port == "9120" && IPV6.ipv6_literal,
+        "ipv6 literal and port were not separated");
+    const auto DNS = parse_tcp_endpoint("alpha-raft.chat.test:9120");
+    require(DNS.host == "alpha-raft.chat.test" && DNS.port == "9120" &&
+                !DNS.ipv6_literal,
+            "dns endpoint changed");
+
+    for (const auto* const INVALID :
+         {"::1:9110", "[::1]:", "[::1:9110", "[]:9110"}) {
+        try {
+            static_cast<void>(parse_tcp_endpoint(INVALID));
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        throw std::runtime_error("invalid endpoint passed validation");
+    }
+}
+
 }  // namespace
 
 int main( ) {
     test_isolated_readers( );
     test_ticket( );
+    test_endpoints( );
 }

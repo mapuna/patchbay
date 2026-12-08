@@ -32,6 +32,7 @@ struct Member {
     NodeId      node;
     std::string chat_address;
     std::string control_address;
+    std::string certificate_dns;
 };
 
 struct Configuration {
@@ -43,16 +44,38 @@ struct Configuration {
 };
 
 [[nodiscard]] Member parse_member(std::string_view specification) {
-    const auto FIRST = specification.find(',');
-    const auto LAST  = specification.rfind(',');
-    if (FIRST == std::string_view::npos || FIRST == LAST ||
-        !name_is_valid(specification.substr(0, FIRST))) {
-        throw std::invalid_argument("expected node,chat-address,raft-address");
+    constexpr auto EXPECTED =
+        "expected node,chat-address,raft-address[,certificate-dns]";
+    const auto NAME_END = specification.find(',');
+    const auto NAME     = specification.substr(0, NAME_END);
+    if (NAME_END == std::string_view::npos || !name_is_valid(NAME)) {
+        throw std::invalid_argument(EXPECTED);
     }
-    return {.node = {.value = std::string(specification.substr(0, FIRST))},
-            .chat_address =
-                std::string(specification.substr(FIRST + 1, LAST - FIRST - 1)),
-            .control_address = std::string(specification.substr(LAST + 1))};
+    specification.remove_prefix(NAME_END + 1);
+    const auto CHAT_END = specification.find(',');
+    if (CHAT_END == std::string_view::npos) {
+        throw std::invalid_argument(EXPECTED);
+    }
+    const auto CHAT = specification.substr(0, CHAT_END);
+    specification.remove_prefix(CHAT_END + 1);
+    const auto CONTROL_END = specification.find(',');
+    const auto CONTROL     = specification.substr(0, CONTROL_END);
+    const auto ENDPOINT    = parse_tcp_endpoint(CONTROL);
+    if (CONTROL_END == std::string_view::npos && ENDPOINT.ipv6_literal) {
+        throw std::invalid_argument(
+            "an ipv6 peer address requires a certificate dns name");
+    }
+    const auto CERTIFICATE = CONTROL_END == std::string_view::npos
+                                 ? ENDPOINT.host
+                                 : specification.substr(CONTROL_END + 1);
+    if (CERTIFICATE.empty( ) ||
+        CERTIFICATE.find(',') != std::string_view::npos) {
+        throw std::invalid_argument(EXPECTED);
+    }
+    return {.node            = {.value = std::string(NAME)},
+            .chat_address    = std::string(CHAT),
+            .control_address = std::string(CONTROL),
+            .certificate_dns = std::string(CERTIFICATE)};
 }
 
 [[nodiscard]] std::string read_pem(const std::filesystem::path& name) {
@@ -65,14 +88,6 @@ struct Configuration {
     return std::move(contents).str( );
 }
 
-[[nodiscard]] std::string bind_address(const std::string& advertised) {
-    const auto PORT = advertised.rfind(':');
-    if (PORT == std::string::npos) {
-        throw std::invalid_argument("address requires a port");
-    }
-    return "0.0.0.0" + advertised.substr(PORT);
-}
-
 [[nodiscard]] Configuration configure(std::span<char*> args) {
     constexpr std::size_t FIRST_MEMBER = 7;
     constexpr std::size_t ORIGIN       = 6;
@@ -81,7 +96,7 @@ struct Configuration {
         throw std::invalid_argument(
             "usage: chat-node coordinator|peer node incarnation state-dir "
             "pem-dir origin "
-            "node,chat-address,raft-address [...]");
+            "node,chat-address,raft-address[,certificate-dns] [...]");
     }
     const std::string MODE(args[1]);
     const std::string NAME(args[2]);
@@ -116,16 +131,20 @@ struct Configuration {
         const auto& member =
             config.members.emplace_back(parse_member(SPECIFICATION));
         cluster.endpoints.push_back(
-            {.node            = member.node,
-             .address         = member.control_address,
-             .certificate_dns = member.control_address.substr(
-                 0, member.control_address.rfind(':')),
+            {.node              = member.node,
+             .address           = member.control_address,
+             .certificate_dns   = member.certificate_dns,
              .voter_incarnation = NodeIncarnation{.value = "chat-replica"}});
         voters.push_back({.node = member.node,
                           .id = static_cast<std::int32_t>(voters.size( ) + 1)});
         if (member.node.value == NAME) {
-            config.chat_listener = bind_address(member.chat_address);
-            cluster.listener     = bind_address(member.control_address);
+            config.chat_listener =
+                "*:" +
+                std::string(parse_tcp_endpoint(member.chat_address).port);
+            // grpc's wildcard listener covers both ip families.
+            cluster.listener =
+                "[::]:" +
+                std::string(parse_tcp_endpoint(member.control_address).port);
         }
     }
     if (config.chat_listener.empty( )) {

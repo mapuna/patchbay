@@ -17,13 +17,13 @@ x-process: &process
 x-worker: &worker
   <<: *process
   tmpfs: ["/state:mode=1777"]
-  ports: ["127.0.0.1::9110"]
+  ports: ["${CHAT_PUBLISH_ADDRESS:-127.0.0.1}::9110"]
 
 services:
   origin:
     <<: *process
-    command: [/demo/chat-origin, "0.0.0.0:9100"]
-    ports: ["127.0.0.1::9100"]
+    command: [/demo/chat-origin, "*:9100"]
+    ports: ["${CHAT_ORIGIN_PUBLISH_ADDRESS:-127.0.0.1}::9100"]
     networks: [application]
   alpha:
     <<: *worker
@@ -55,6 +55,8 @@ services:
       authority: {aliases: [solo-raft]}
 
 networks:
-  application: {}
+  application:
+    enable_ipv6: ${CHAT_IPV6:-false}
   authority:
     internal: true
+    enable_ipv6: ${CHAT_IPV6:-false}

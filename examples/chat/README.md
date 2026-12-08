@@ -8,7 +8,7 @@ Follow Alice's text from the origin to `alpha`, then across the relay to the vie
 
 ## Build
 
-Build and install Patchbay 0.3.0 with its cluster component. Configure the chat separately against that install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
+Build and install Patchbay 0.4.0 with its cluster component. Configure the chat separately against that install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
 
 ```sh
 cmake -S . -B build/patchbay \
@@ -62,7 +62,12 @@ To run in coordinator mode, stop the deployment, set `CHAT_MODE=coordinator` and
 
 ```sh
 python3 examples/chat/run_demo.py --bin build/chat
+python3 examples/chat/run_demo.py --bin build/chat --ip-family ipv6 --ip-family dual
 ```
+
+The first command uses IPv4-only application and authority networks. The second repeats the scenarios on IPv6-only and dual-stack networks. The dual-stack run connects to the origin over IPv6 and to the published worker ports over IPv4. The IPv6-only override requires Compose 2.33.1 and Docker Engine 28.0 or later. [Compose 2.33.1 release](https://github.com/docker/compose/releases/tag/v2.33.1) · [Docker Engine 28 release notes](https://docs.docker.com/engine/release-notes/28/)
+
+For an interactive IPv6-only deployment, set `CHAT_ORIGIN_PUBLISH_ADDRESS` and `CHAT_PUBLISH_ADDRESS` to `[::1]`. Add `-f examples/chat/compose.ipv6.yaml` after `-f examples/chat/compose.yaml` in each Compose command, including `down`.
 
 The script runs the terminal client on one worker and the distributed scenario in both startup modes. It checks that Alice’s publishing and viewing can land on different workers, that two viewers share a relay, and that revoking Bob’s subscription leaves Carol’s delivery intact. It removes the viewer worker from the application network and checks that the terminal reconnects through a different worker, restores its subscriptions and continues receiving the original upstream. Finally it isolates Alice’s source owner from the authority while keeping its origin connection intact. The origin log shows the old attempt close before the new owner opens a distinct stream instance. CTest also checks that a stalled reader overruns its bounded queue while a fast reader continues.
 
@@ -72,13 +77,13 @@ Build the three binaries using the [build instructions](#build). The same build 
 
 ### LAN Addresses and Ports
 
-Give each worker a stable IPv4 address. Publish the following names in internal DNS, or add equivalent entries to `/etc/hosts` on the workers and trusted clients. Replace the sample IPs with addresses on your LAN.
+Give each worker stable addresses from the IP families your LAN routes. Publish an A record for IPv4 and an AAAA record for IPv6, or add equivalent entries to `/etc/hosts` on the workers and trusted clients. For a dual-stack deployment, both records for a name must lead to the same worker. Replace the sample IPs with addresses on your LAN.
 
-| Worker | IPv4 Address | Application Name | Peer TLS Name |
-| --- | --- | --- | --- |
-| `alpha` | `10.20.0.11` | `alpha.chat.test` | `alpha-raft.chat.test` |
-| `beta` | `10.20.0.12` | `beta.chat.test` | `beta-raft.chat.test` |
-| `gamma` | `10.20.0.13` | `gamma.chat.test` | `gamma-raft.chat.test` |
+| Worker | IPv4 Address | IPv6 Address | Application Name | Peer TLS Name |
+| --- | --- | --- | --- | --- |
+| `alpha` | `10.20.0.11` | `fd42:20::11` | `alpha.chat.test` | `alpha-raft.chat.test` |
+| `beta` | `10.20.0.12` | `fd42:20::12` | `beta.chat.test` | `beta-raft.chat.test` |
+| `gamma` | `10.20.0.13` | `fd42:20::13` | `gamma.chat.test` | `gamma-raft.chat.test` |
 
 | TCP Port | Destination | Allowed Initiators |
 | --- | --- | --- |
@@ -86,7 +91,7 @@ Give each worker a stable IPv4 address. Publish the following names in internal 
 | `9110` | The application listener on every worker | Approved client hosts. A terminal connects first to an ingress worker and then to the worker named in its ticket. |
 | `9120` | The Patchbay listener on every worker | The other configured workers. Patchbay uses mutual TLS for Raft and relays. |
 
-The application ports carry plain TCP. Both accept trusted demo commands, including origin retirement and worker-side access withdrawal. Limit access to the demo machines and participants authorized to operate the deployment. The worker binds its two ports on all IPv4 interfaces, so apply the allowlist on each host.
+The application ports carry plain TCP. Both accept trusted demo commands, including origin retirement and worker-side access withdrawal. Limit access to the demo machines and participants authorized to operate the deployment. The worker listens on all available IPv4 and IPv6 interfaces, so apply the allowlist to both families on each host.
 
 ### Shared Worker Configuration and Certificates
 
@@ -102,7 +107,9 @@ members=(
 )
 ```
 
-Use your private CA to issue each worker a certificate usable for client and server authentication, with the peer hostname as its sole DNS subject alternative name. For a short-lived demo, run the following on the signer in a new directory. It reads the roster and issues one certificate per worker with OpenSSL. [OpenSSL certificate commands](https://docs.openssl.org/3.0/man1/openssl-x509/)
+Names use `host:port`. Enclose a literal IPv6 address in brackets, as in `[fd42:20::11]:9100` for the origin. A worker entry with a literal IPv6 peer address needs a fourth field for the certificate DNS name. For example, `alpha,[fd42:20::11]:9110,[fd42:20::11]:9120,alpha-raft.chat.test` tells clients and peers where to connect and tells peers which name to verify. With the three-field form, the peer hostname is the certificate name.
+
+Use your private CA to issue each worker a certificate usable for client and server authentication, with that name as its sole DNS subject alternative name. For a short-lived demo, run the following on the signer in a new directory. It reads the roster and issues one certificate per worker with OpenSSL. [OpenSSL certificate commands](https://docs.openssl.org/3.0/man1/openssl-x509/)
 
 ```bash
 (
@@ -120,8 +127,13 @@ Use your private CA to issue each worker a certificate usable for client and ser
 
   for member in "${members[@]}"; do
     node=${member%%,*}
-    peer=${member##*,}
-    dns=${peer%:*}
+    peer=${member#*,}
+    peer=${peer#*,}
+    if [[ $peer == *,* ]]; then
+      dns=${peer##*,}
+    else
+      dns=${peer%:*}
+    fi
     openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$node" \
       -keyout "$node.key" -out "$node.csr"
     printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$dns" \
@@ -158,7 +170,7 @@ Once the workers report `READY`, verify a peer connection from `alpha` to `beta`
 ```bash
 certs="$HOME/patchbay-chat/certs"
 peer=beta-raft.chat.test
-getent ahostsv4 "$peer"
+getent ahosts "$peer"
 timeout 5 openssl s_client -brief -connect "$peer:9120" -servername "$peer" \
   -verify_hostname "$peer" -verify_return_error -CAfile "$certs/root.crt" \
   -cert "$certs/alpha.crt" -key "$certs/alpha.key" -tls1_3 -alpn h2 </dev/null

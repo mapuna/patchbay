@@ -6,7 +6,7 @@ The dashboard and recorder are both sessions because the host places and closes 
 
 ## Build and Run
 
-Run from the repository root on Linux with CMake and a C++20 compiler. Use the listed install prefix or set `CMAKE_PREFIX_PATH` to an existing Patchbay 0.3.0 installation.
+Run from the repository root on Linux with CMake and a C++20 compiler. Use the listed install prefix or set `CMAKE_PREFIX_PATH` to an existing Patchbay 0.4.0 installation.
 
 ```sh
 cmake -S . -B build/core -DCMAKE_BUILD_TYPE=Release

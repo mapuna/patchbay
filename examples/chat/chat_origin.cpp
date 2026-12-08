@@ -183,7 +183,8 @@ int main(int argc, char** argv) {
     const std::span ARGS(argv, static_cast<std::size_t>(argc));
     try {
         if (ARGS.size( ) != 2) {
-            throw std::invalid_argument("usage: chat-origin host:port");
+            throw std::invalid_argument(
+                "usage: chat-origin host:port (use [ipv6]:port for a literal)");
         }
         Origin origin;
         serve(ARGS[1], [&origin](Channel& peer) { origin.handle(peer); });
