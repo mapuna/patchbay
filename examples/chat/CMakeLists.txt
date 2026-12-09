@@ -8,9 +8,9 @@ Copyright: Anupam Gupta <mapuna@gmail.com>
 ]]
 
 cmake_minimum_required(VERSION 3.20)
-project(patchbay_chat VERSION 0.4.0 LANGUAGES CXX)
+project(patchbay_chat VERSION 0.5.0 LANGUAGES CXX)
 
-find_package(patchbay "${PROJECT_VERSION}" EXACT CONFIG REQUIRED COMPONENTS cluster)
+find_package(patchbay 0.4.0 EXACT CONFIG REQUIRED COMPONENTS cluster)
 
 add_executable(chat-origin chat_origin.cpp)
 add_executable(chat-node chat_node.cpp)
@@ -19,6 +19,14 @@ add_executable(chat chat_client.cpp)
 target_link_libraries(chat-origin PRIVATE patchbay::patchbay)
 target_link_libraries(chat-node PRIVATE patchbay::cluster)
 target_link_libraries(chat PRIVATE patchbay::patchbay)
+
+option(PATCHBAY_CHAT_PRIVATE "Enable the experimental private chat client" OFF)
+if(PATCHBAY_CHAT_PRIVATE)
+    find_package(OpenSSL 3.5 REQUIRED COMPONENTS Crypto)
+    find_package(unofficial-sodium CONFIG REQUIRED)
+    target_compile_definitions(chat PRIVATE PATCHBAY_CHAT_PRIVATE)
+    target_link_libraries(chat PRIVATE OpenSSL::Crypto unofficial-sodium::sodium)
+endif()
 
 foreach(target IN ITEMS chat-origin chat-node chat)
     set_target_properties("${target}" PROPERTIES CXX_EXTENSIONS OFF)
@@ -31,4 +39,11 @@ if(BUILD_TESTING)
     target_link_libraries(chat-state-test PRIVATE patchbay::patchbay)
     set_target_properties(chat-state-test PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME chat_state COMMAND chat-state-test)
+    if(PATCHBAY_CHAT_PRIVATE)
+        add_executable(chat-ratchet-test chat_ratchet_test.cpp)
+        target_link_libraries(chat-ratchet-test PRIVATE patchbay::patchbay OpenSSL::Crypto unofficial-sodium::sodium)
+        set_target_properties(chat-ratchet-test PROPERTIES CXX_EXTENSIONS OFF)
+        target_compile_options(chat-ratchet-test PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME chat_ratchet COMMAND chat-ratchet-test)
+    endif()
 endif()

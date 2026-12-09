@@ -87,7 +87,8 @@ private:
             const auto MESSAGE = peer.read(POLL_INTERVAL);
             if (MESSAGE && MESSAGE->size( ) == 2 &&
                 MESSAGE->front( ) == "MSG" &&
-                message_is_valid(MESSAGE->at(1))) {
+                (message_is_valid(MESSAGE->at(1)) ||
+                 private_slot_is_valid(MESSAGE->at(1)))) {
                 FEED->publish(encode_frame({"MESSAGE", name, MESSAGE->at(1)}));
             } else if (MESSAGE) {
                 static_cast<void>(

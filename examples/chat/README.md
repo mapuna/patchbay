@@ -1,14 +1,27 @@
 # Patchbay Text Chat
 
-Each user publishes a named text source and opens a separate viewer connection. Patchbay can assign Alice’s publisher to `alpha` and Alice’s viewer to `beta`. If Bob and Carol view Alice through `gamma`, that worker opens one relay from `alpha` and delivers the text to both viewers. Users choose which sources to follow and can subscribe to several at once.
+Each chat terminal publishes a text source and opens a separate viewer connection. Patchbay can assign Alice’s publisher to `alpha` and Alice’s viewer to `beta`. If Bob and Carol view Alice through `gamma`, that worker opens one relay from `alpha` and delivers the text to both viewers. The public mode uses a name for each source and lets users choose which sources to follow. The private mode uses random source aliases and gives each device the same set of sources to follow.
 
-`chat-origin` accepts publisher connections and records the opening and retirement of each worker’s upstream attempt. `chat-node` embeds the installed Patchbay library and drives source placement, viewer admission, local delivery and peer relay. `chat` is an interactive line-oriented terminal client. The example uses a public text catalog and a trusted demo network for application commands. The Patchbay connections between workers use mutual TLS. Text messages are live and ephemeral. Each worker offers 64 viewer slots, each viewer can follow up to 16 sources, and a message can contain up to 1,000 bytes of text.
+`chat-origin` accepts publisher connections and records the opening and retirement of each worker’s upstream attempt. `chat-node` embeds the installed Patchbay library and drives source placement, viewer admission, local delivery and peer relay. `chat` is an interactive line-oriented terminal client. The example uses a trusted demo network for application commands, and the Patchbay connections between workers use mutual TLS. Text messages are live and ephemeral. Each worker offers 64 viewer slots, and each viewer can follow up to 16 sources.
 
-Follow Alice's text from the origin to `alpha`, then across the relay to the viewers on `gamma`. The publisher name is the source ID in this example. Each viewer has a session generation and a capacity slot on its serving worker. [Source Ownership](../../GUIDE.md#source-ownership) · [Placement and Admission](../../GUIDE.md#placement-and-admission) · [Subscriptions and Relays](../../GUIDE.md#subscriptions-and-relays)
+Follow Alice's text from the origin to `alpha`, then across the relay to the viewers on `gamma`. Her publisher name or random alias is the source ID. Each viewer has a session generation and a capacity slot on its serving worker. [Source Ownership](../../GUIDE.md#source-ownership) · [Placement and Admission](../../GUIDE.md#placement-and-admission) · [Subscriptions and Relays](../../GUIDE.md#subscriptions-and-relays)
+
+## Chat Scenarios
+
+A private delivery group is the set of devices that all follow the same publisher aliases. It can carry several conversations with different members. A private room is the subset invited to read and send room messages.
+
+| Scenario | Current Behavior |
+| --- | --- |
+| Public Text Chat | Named publishers appear in a public source catalog. Two users can follow each other, or several viewers can follow one publisher. Viewers can subscribe and unsubscribe. The text is plaintext, with a limit of 1,000 bytes per message. |
+| Private One-to-One Chat | Any pair of invited devices in the same delivery group can exchange end-to-end encrypted direct messages in both directions. A delivery group can be provisioned without rooms. |
+| Private Group Chat | An invite-only room lets each sender encrypt and sign a message once. All authorized members can open the same ciphertext. Devices outside the room receive the same publisher slots and lack the room keys. |
+| Overlapping Private Rooms | A delivery group can include 2 to 16 devices and up to 16 rooms. A terminal can switch between its rooms and direct conversations without changing its subscriptions. |
+| Viewer Recovery | A terminal can reconnect its viewer to another worker and restore its subscriptions while the process and its publisher remain running. |
+| Private Message Validation | The ratchets accept bounded reordering and reject replays, tampering, and forged room senders. Fresh invitations can exclude a removed member from future room messages. |
 
 ## Build
 
-Build and install Patchbay 0.4.0 with its cluster component. Configure the chat separately against that install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
+Chat example 0.5.0 requires exactly Patchbay 0.4.0 with its cluster component. Build and install that library, then configure the chat separately against the install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
 
 ```sh
 cmake -S . -B build/patchbay \
@@ -58,6 +71,52 @@ In Alice’s terminal type `/sub Bob`. In Bob’s and Carol’s terminals type `
 
 To run in coordinator mode, stop the deployment, set `CHAT_MODE=coordinator` and start fresh containers. Use `docker compose -f examples/chat/compose.yaml down` to stop the demo.
 
+## Private Chat
+
+Build the same example with `-DPATCHBAY_CHAT_PRIVATE=ON` in the chat CMake command above. The private client requires libsodium and OpenSSL 3.5 or later from the central vcpkg toolchain. The origin and workers use the same commands as the public demo. Use the origin and worker binaries from chat 0.5.0 so they can carry the larger private slots.
+
+Choose a device to provision invitations away from the cluster. The command below creates four one-use invitations in a new directory. The first room contains devices 1, 2, and 3. The second contains devices 2 and 4. Every pair of devices in this delivery group can also exchange direct messages.
+
+```sh
+build/chat/chat --provision invites 4 1,2,3 2,4
+```
+
+Deliver each invitation to its intended device in person or over an authenticated channel with post-quantum confidentiality. The provisioner knows all initial keys, so the participants must trust it. Keep each invitation in a directory owned by its recipient with file mode `0600`. The client consumes the file when it opens the invitation. Avoid retaining copies or backups. The client keeps ratchet state in memory and needs fresh invitations for the group after a terminal restarts. When adding or removing members, stop the old sessions and provision the new roster. A removed member can keep any old keys or plaintext they saved.
+
+After the origin and workers are running, start one terminal per invited device. These sample addresses refer to the [multi-host deployment](#multiple-linux-hosts). Supply the device's own invitation file and omit the last two arguments to let the cluster choose eligible publishing and viewing workers.
+
+```sh
+build/chat/chat --private alpha.chat.test:9100 beta.chat.test:9110,alpha.chat.test:9110 \
+  /path/to/1.invite alpha beta
+```
+
+Run `/rooms` to list the rooms in your invitation. Use `/room 1` to choose a room, `/dm 4` to choose a device, or `/quit` to close the terminal. A line of up to 701 bytes is queued for the selected destination. After the terminals are connected, device 1 can speak to devices 2 and 3 in room 1, and device 4 can hear device 2 in room 2. Your terminal keeps following all four publishers when you switch conversations. Delivery is live, so messages sent while a viewer is offline can be lost. A recovering viewer reopens its worker connection and follows the same publishers.
+
+### Ratchet Keys
+
+In a direct conversation, every message gets a one-use key. When a reply arrives with a fresh ML-KEM-768 exchange, the recipient incorporates the new shared secret into the root key and establishes a new sending chain for its own next reply. The direct-message profile has no classical DH or classical key-exchange fallback. It uses the existing vcpkg OpenSSL provider for ML-KEM-768 and libsodium for HKDF-SHA-256, HMAC-SHA-256, and XChaCha20-Poly1305. This is the Patchbay wire format, with its own invitation and slot versions. [ML-KEM in OpenSSL](https://docs.openssl.org/3.6/man7/EVP_PKEY-ML-KEM/)
+
+In a room, each sender advances a separate message-key chain, encrypts once, and signs with an ML-DSA-65 key. The receivers share that sender's chain and have only the public key for checking signatures. A leaked room chain can expose later messages from that sender until fresh invitations establish new keys. Both ratchets keep at most 128 skipped keys per receiver for reordering. [ML-DSA in OpenSSL](https://docs.openssl.org/3.6/man7/EVP_PKEY-ML-DSA/)
+
+### Privacy Scope
+
+For each connected publisher, four slots per second carry 4,096 bytes each, encoded as 8,192 hex characters by the text framing. A slot carries an encrypted message, encrypted direct-channel setup, or random cover bytes. Suppose device 1 sends a room message to devices 2 and 3 while device 4 belongs to a different room. All four devices follow the same set of feeds. The cluster sees a slot from device 1's publisher alias. The room and recipient are inside the encryption. The same subscriptions and slot sizes also carry direct messages. This gives conversations cover against passive observation while devices stay connected independently of what they are discussing. If a room contains everyone in the delivery group, observing that group can reveal the room roster.
+
+The terminal connects directly to the origin to publish. The origin sees the client's network address and the publisher alias on that connection. The terminal also connects directly to a serving worker to receive. That worker sees the client's network address, viewer session, and subscribed aliases. An operator with access to both sides can correlate those observations with connection times and retries. Authorized recipients see sender device numbers, and the offline provisioner knows the membership and initial keys. [Publisher and Viewer Connections](chat_client.cpp) · [Terminal Display](chat_private.hpp) · [Invitation Provisioning](chat_private_invite.hpp)
+
+The terminal knows the configured origin and ingress addresses. It learns the serving worker's address and node ID from the admission ticket, dials that address, and displays the worker's name. Publisher registration returns the publisher's assigned worker, and subscription route replies name the source owner. These values are visible in the application protocol even when a terminal hides a diagnostic from view. [Admission Ticket](chat_wire.hpp) · [Worker Replies](chat_node.cpp)
+
+The private terminal and the application services use the example's trusted network. Workers authenticate one another with mutual TLS. The privacy model assumes honest forwarding, confidential invitations, and uncompromised terminals.
+
+### Private Test Scenarios
+
+The private suite runs six Compose scenarios with four disposable client containers and three workers. Each cluster mode, coordinator and peer, runs over IPv4-only, IPv6-only, and dual-stack networks. The suite exercises two overlapping rooms, bidirectional direct messages, fixed-size opaque slots, and room delivery after viewer failover. CTest exercises tampering, replay, sender forgery, delayed and reordered messages, and exclusion after rotation. [Private Compose Suite](run_private_demo.py) · [Ratchet Tests](chat_ratchet_test.cpp)
+
+```sh
+python3 examples/chat/run_private_demo.py --bin build/chat \
+  --ip-family ipv4 --ip-family ipv6 --ip-family dual
+```
+
 ## Scripted Scenarios
 
 ```sh
@@ -69,7 +128,22 @@ The first command uses IPv4-only application and authority networks. The second 
 
 For an interactive IPv6-only deployment, set `CHAT_ORIGIN_PUBLISH_ADDRESS` and `CHAT_PUBLISH_ADDRESS` to `[::1]`. Add `-f examples/chat/compose.ipv6.yaml` after `-f examples/chat/compose.yaml` in each Compose command, including `down`.
 
-The script runs the terminal client on one worker and the distributed scenario in both startup modes. It checks that Alice’s publishing and viewing can land on different workers, that two viewers share a relay, and that revoking Bob’s subscription leaves Carol’s delivery intact. It removes the viewer worker from the application network and checks that the terminal reconnects through a different worker, restores its subscriptions and continues receiving the original upstream. Finally it isolates Alice’s source owner from the authority while keeping its origin connection intact. The origin log shows the old attempt close before the new owner opens a distinct stream instance. CTest also checks that a stalled reader overruns its bounded queue while a fast reader continues.
+The public suite runs nine Compose scenarios across the three address configurations. Each includes a single-worker terminal run, a coordinator cluster, and a peer cluster. The cluster scenarios check that Alice’s publishing and viewing can land on different workers, that two viewers share a relay, and that revoking Bob’s subscription leaves Carol’s delivery intact. The script removes the viewer worker from the application network and checks that the terminal reconnects through a different worker, restores its subscriptions and continues receiving the original upstream. It also isolates Alice’s source owner from the authority while keeping its origin connection intact. The origin log shows the old attempt close before the new owner opens a distinct stream instance. CTest checks that a stalled reader overruns its bounded queue while a fast reader continues. [Public Compose Suite](run_demo.py) · [Chat State Tests](chat_state_test.cpp)
+
+## Chat Roadmap
+
+### Network Anonymity and Hidden Workers
+
+The first priority after 0.5.0 is to hide client network addresses from the origin and workers, and to hide worker addresses and identities from terminals. A deployment test will check both directions. The origin and workers should see a relay endpoint in place of the client's network address. The terminal should work through a public entry endpoint, including after viewer failover, without receiving a worker address or ID in a ticket, route reply, or diagnostic. The design will specify which relays can correlate these connections and which forms of operator collusion and active traffic analysis the design addresses.
+
+### Other Open Scenarios
+
+| Scenario | Work Remaining |
+| --- | --- |
+| Live Private Membership | Join or leave a running room, add a device, revoke an invitation, and rekey online after a roster change. Chat 0.5.0 uses fresh invitations for a new roster. |
+| Offline and Durable Chat | Store and forward messages, retain history, send delivery receipts, and resume after a terminal restart. Losing the publisher connection ends private publication. |
+| Additional Chat Features | Direct messages across delivery groups, public encrypted rooms, accounts with linked devices, attachments, voice, and video. |
+| Deployment Qualification | Internet-facing client admission, independent review of the private chat format, a physical two-host private-chat VPN run, Android and BLE, and performance benchmarking. The private test results come from the trusted Compose networks described above. |
 
 ## Multiple Linux Hosts
 
@@ -204,5 +278,12 @@ Verify the TLS and chat steps from each participating DMZ before testing an outa
 | [chat_media.hpp](chat_media.hpp) | Adapts an origin connection to Patchbay’s source and relay callbacks. |
 | [chat_feed.hpp](chat_feed.hpp) | Gives each consumer an independent read cursor over a bounded set of text frames. |
 | [chat_socket.hpp](chat_socket.hpp), [chat_wire.hpp](chat_wire.hpp) | Carry bounded text frames and encode the exact admission ticket. |
+| [chat_private.hpp](chat_private.hpp), [chat_private_invite.hpp](chat_private_invite.hpp) | Wrap private messages and cover traffic in fixed-size slots, select a conversation locally, and provision one-use invitations. |
+| [chat_ratchet.hpp](chat_ratchet.hpp), [chat_group_ratchet.hpp](chat_group_ratchet.hpp), [chat_ratchet_crypto.hpp](chat_ratchet_crypto.hpp) | Advance direct and room message keys using OpenSSL and libsodium primitives. |
 | [chat_state_test.cpp](chat_state_test.cpp), [run_demo.py](run_demo.py), [compose.yaml](compose.yaml) | Exercise wire framing, slow readers, placement, relay sharing, revocation, reconnect and source handoff. |
-| [CMakeLists.txt](CMakeLists.txt) | Builds the three executables and the queue and wire test against the installed cluster package. |
+| [chat_ratchet_test.cpp](chat_ratchet_test.cpp), [run_private_demo.py](run_private_demo.py) | Exercise the private ratchets, room and direct delivery, and viewer recovery. |
+| [CMakeLists.txt](CMakeLists.txt) | Builds the three executables and their tests against the installed cluster package. |
+
+## Versioning
+
+Chat 0.5.0 starts the example's independent release series at tag `chat-v0.5.0`. It adds optional private rooms, one-to-one messages, and cover traffic over Patchbay 0.4.0. The invitation and slot formats have their own versions. Patchbay worker connections use peer protocol 2.

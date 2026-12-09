@@ -27,10 +27,13 @@
 
 namespace patchbay::chat {
 
-inline constexpr std::size_t MAX_FRAME_BYTES    = 4096;
-inline constexpr std::size_t MAX_MESSAGE_BYTES  = 1000;
-inline constexpr std::size_t MAX_FIELDS         = 10;
-inline constexpr std::size_t MAX_NAME_BYTES     = 64;
+inline constexpr std::size_t PRIVATE_SLOT_BYTES     = 4096;
+inline constexpr std::size_t PRIVATE_SLOT_HEX_BYTES = 2 * PRIVATE_SLOT_BYTES;
+inline constexpr std::size_t MAX_MESSAGE_BYTES      = 1000;
+inline constexpr std::size_t MAX_FIELDS             = 10;
+inline constexpr std::size_t MAX_NAME_BYTES         = 64;
+inline constexpr std::size_t MAX_FRAME_BYTES =
+    PRIVATE_SLOT_HEX_BYTES + MAX_NAME_BYTES + 16;
 inline constexpr std::size_t TICKET_FIELD_COUNT = 6;
 
 using Frame = std::vector<std::string>;
@@ -65,6 +68,14 @@ using Frame = std::vector<std::string>;
 [[nodiscard]] inline bool message_is_valid(std::string_view message) {
     return !message.empty( ) && message.size( ) <= MAX_MESSAGE_BYTES &&
            visible_field(message);
+}
+
+[[nodiscard]] inline bool private_slot_is_valid(std::string_view slot) {
+    return slot.size( ) == PRIVATE_SLOT_HEX_BYTES &&
+           std::ranges::all_of(slot, [](unsigned char byte) {
+               return (byte >= '0' && byte <= '9') ||
+                      (byte >= 'a' && byte <= 'f');
+           });
 }
 
 /* the socket reader removes the newline before passing a frame here. */

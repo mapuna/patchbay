@@ -1,12 +1,15 @@
 /*
  * run the text terminal client. keep the publisher socket separate from
  * the viewer socket, follow admission tickets to the chosen worker, and
- * restore the desired subscriptions after a viewer reconnects.
+ * restore the desired subscriptions after a viewer reconnects. private
+ * sessions publish fixed-size slots and follow the full invited cohort.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
  */
 
+#include <atomic>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -17,6 +20,9 @@
 #include <utility>
 
 #include "chat_socket.hpp"
+#ifdef PATCHBAY_CHAT_PRIVATE
+#include "chat_private.hpp"
+#endif
 
 namespace patchbay::chat {
 namespace {
@@ -91,10 +97,15 @@ void enroll(const std::vector<std::string>& entrances, std::string_view name,
 
 class Viewer {
 public:
-    Viewer(std::vector<std::string> entrances, std::string first_destination)
+    using Delivery = std::function<void(const Frame&)>;
+
+    Viewer(std::vector<std::string> entrances, std::string first_destination,
+           std::set<std::string> subscriptions = { }, Delivery delivery = { })
         : ingress(std::move(entrances)),
           preferred(std::move(first_destination)),
           session(viewer_id( )),
+          desired(std::move(subscriptions)),
+          delivery(std::move(delivery)),
           reader([this](const std::stop_token& stop) { receive(stop); }) {}
 
     void command(std::string_view command, std::string_view argument) {
@@ -199,25 +210,49 @@ private:
         out << "]\n" << std::flush;
     }
 
+    void handle_frame(const Frame& frame, std::set<std::string>& subscribed) {
+        if (delivery) {
+            if (frame.size( ) == 2 && frame.front( ) == "SUBSCRIBED") {
+                subscribed.insert(frame.at(1));
+            } else if (frame.size( ) == 2 && frame.front( ) == "REVOKED") {
+                subscribed.erase(frame.at(1));
+            }
+            delivery(frame);
+            return;
+        }
+        if (frame.size( ) == 2 && frame.front( ) == "REVOKED") {
+            const std::scoped_lock LOCK(mutex);
+            desired.erase(frame.at(1));
+        }
+        print(frame);
+    }
+
+    [[nodiscard]] bool heartbeat(Channel&                     current,
+                                 const std::set<std::string>& subscribed) {
+        const std::scoped_lock LOCK(mutex);
+        return current.write({"PING"}) &&
+               (!delivery ||
+                std::ranges::all_of(desired, [&](const auto& source) {
+                    return subscribed.contains(source) ||
+                           current.write({"SUB", source});
+                }));
+    }
+
     void follow(Channel& current, const std::stop_token& stop) {
-        auto last_reply = Clock::now( );
-        auto next_ping  = last_reply + HEARTBEAT;
+        auto                  last_reply = Clock::now( );
+        auto                  next_ping  = last_reply + HEARTBEAT;
+        std::set<std::string> subscribed;
         while (!stop.stop_requested( ) && current.open( )) {
             if (const auto FRAME = current.read(POLL_INTERVAL)) {
                 last_reply = Clock::now( );
-                if (FRAME->size( ) == 2 && FRAME->front( ) == "REVOKED") {
-                    const std::scoped_lock LOCK(mutex);
-                    desired.erase(FRAME->at(1));
-                }
-                print(*FRAME);
+                handle_frame(*FRAME, subscribed);
             }
             const auto NOW = Clock::now( );
             if (NOW - last_reply >= VIEW_TIMEOUT) {
                 return;
             }
             if (NOW >= next_ping) {
-                const std::scoped_lock LOCK(mutex);
-                if (!current.write({"PING"})) {
+                if (!heartbeat(current, subscribed)) {
                     return;
                 }
                 next_ping = NOW + HEARTBEAT;
@@ -254,12 +289,119 @@ private:
     std::string              session;
     std::mutex               mutex;
     std::set<std::string>    desired;
+    Delivery                 delivery;
     std::string              destination;
     Channel*                 socket = nullptr;
     std::jthread             reader;
 };
 
+#ifdef PATCHBAY_CHAT_PRIVATE
+
+void provision_private(std::span<char*> args) {
+    if (args.size( ) < 4) {
+        throw std::invalid_argument(
+            "usage: chat --provision DIRECTORY DEVICES [ROOM-MEMBERS ...]");
+    }
+    const auto COUNT = parse_unsigned(args[3]);
+    if (!COUNT || *COUNT < 2 || *COUNT > private_chat::MAX_MEMBERS) {
+        throw std::invalid_argument("invalid device count");
+    }
+    std::vector<std::vector<unsigned int>> rooms;
+    for (const char* const MEMBERS : args.subspan(4)) {
+        auto& room = rooms.emplace_back( );
+        for (const auto& field : ingress_addresses(MEMBERS)) {
+            const auto MEMBER = parse_unsigned(field);
+            if (!MEMBER || *MEMBER == 0 || *MEMBER > *COUNT) {
+                throw std::invalid_argument("invalid room device number");
+            }
+            room.push_back(static_cast<unsigned int>(*MEMBER - 1));
+        }
+        std::ranges::sort(room);
+    }
+    ::umask(S_IRWXG | S_IRWXO);
+    private_chat::provision(args[2], static_cast<unsigned int>(*COUNT), rooms);
+}
+
+void publish_private_slots(const std::stop_token& stop, Channel& publisher,
+                           private_chat::Chat& chat,
+                           std::atomic<bool>&  failed) {
+    auto next = Clock::now( );
+    while (!stop.stop_requested( )) {
+        try {
+            if (!publisher.write({"MSG", chat.slot( )})) {
+                throw std::runtime_error("publisher connection closed");
+            }
+        } catch (const std::exception&) {
+            failed = true;
+            std::osyncstream(std::cerr) << "Private publication stopped. "
+                                           "Reprovision before restarting.\n";
+            return;
+        }
+        next += private_chat::SLOT_INTERVAL;
+        if (next < Clock::now( )) {
+            // resume the schedule without emitting a catch-up burst.
+            next = Clock::now( ) + private_chat::SLOT_INTERVAL;
+        }
+        std::this_thread::sleep_until(next);
+    }
+}
+
+void run_private(std::span<char*> args) {
+    constexpr std::size_t ORIGIN         = 2;
+    constexpr std::size_t INGRESS        = 3;
+    constexpr std::size_t INVITE         = 4;
+    constexpr std::size_t PUBLISH_WORKER = 5;
+    constexpr std::size_t VIEW_WORKER    = 6;
+    if (args.size( ) <= INVITE || args.size( ) > VIEW_WORKER + 1) {
+        throw std::invalid_argument(
+            "usage: chat --private ORIGIN INGRESS INVITE [PUBLISH-WORKER] "
+            "[VIEW-WORKER]");
+    }
+    private_chat::Chat chat(private_chat::load_invite(args[INVITE]));
+    auto               entrances = ingress_addresses(args[INGRESS]);
+    auto               publisher = publish(args[ORIGIN], chat.source( ));
+    enroll(entrances, chat.source( ),
+           args.size( ) > PUBLISH_WORKER ? args[PUBLISH_WORKER] : "");
+    const Viewer VIEWER(
+        std::move(entrances),
+        args.size( ) > VIEW_WORKER ? args[VIEW_WORKER] : "",
+        std::set(chat.sources( ).begin( ), chat.sources( ).end( )),
+        [&chat](const Frame& frame) { chat.receive(frame); });
+    std::atomic<bool> failed = false;
+    std::jthread      sender([&](const std::stop_token& stop) {
+        publish_private_slots(stop, *publisher, chat, failed);
+    });
+    std::osyncstream(std::cout)
+        << "Private chat. Use /rooms, /room NUMBER, /dm DEVICE, or /quit.\n"
+        << std::flush;
+    for (std::string line; !failed && std::getline(std::cin, line);) {
+        if (line == "/quit") {
+            break;
+        }
+        if (!failed && !line.empty( )) {
+            chat.input(line);
+        }
+    }
+    sender.request_stop( );
+    sender.join( );
+    if (failed) {
+        throw std::runtime_error("private publication failed");
+    }
+}
+
+#endif
+
 void run(std::span<char*> args) {
+#ifdef PATCHBAY_CHAT_PRIVATE
+    if (args.size( ) > 1 && std::string_view(args[1]) == "--provision") {
+        provision_private(args);
+        return;
+    }
+    if (args.size( ) > 1 && std::string_view(args[1]) == "--private") {
+        run_private(args);
+        return;
+    }
+#endif
     if (args.size( ) <= NAME_FIELD || args.size( ) > VIEW_WORKER_FIELD + 1 ||
         !name_is_valid(args[NAME_FIELD])) {
         throw std::invalid_argument(

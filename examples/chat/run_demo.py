@@ -6,6 +6,7 @@ Copyright: Anupam Gupta <mapuna@gmail.com>
 
 import argparse
 import os
+import secrets
 import select
 import socket
 import subprocess
@@ -305,8 +306,43 @@ def subscribe(viewer, source, location):
     return viewer.expect("ROUTE", source, location)
 
 
+def opaque_slot_demo(demo):
+    """Check the relay's ability to forward bounded opaque slots to a group."""
+    owners = ("alpha", "beta", "gamma")
+    viewer_workers = ("alpha", "beta", "beta")
+    sources = [secrets.token_hex(16) for _ in owners]
+    with ExitStack() as stack:
+        publishers = [
+            demo.publisher(stack, source, owner)
+            for source, owner in zip(sources, owners, strict=True)
+        ]
+        viewers = [
+            demo.viewer(stack, secrets.token_hex(16), 0, worker)
+            for worker in viewer_workers
+        ]
+        for viewer, worker in zip(viewers, viewer_workers, strict=True):
+            for source, owner in zip(sources, owners, strict=True):
+                subscribe(viewer, source, "local" if worker == owner else "remote")
+        for source, owner in zip(sources, owners, strict=True):
+            for worker in sorted(set(viewer_workers) - {owner}):
+                relay = f"RELAY {source} {worker} "
+                wait_for(
+                    lambda owner=owner, relay=relay: relay in demo.logs(owner),
+                    f"missing {relay}",
+                )
+
+        for source, publisher in zip(sources, publishers, strict=True):
+            # test the chat's full 1000-byte payload as opaque data.
+            slot = secrets.token_hex(500)
+            publisher.send("MSG", slot)
+            for viewer in viewers:
+                assert viewer.expect("MESSAGE", source) == ["MESSAGE", source, slot]
+        assert demo.logs("alpha").count(f"RELAY {sources[0]} beta ") == 1
+
+
 def cluster_demo(demo):
     demo.start("alpha", "beta", "gamma")
+    opaque_slot_demo(demo)
     with ExitStack() as stack:
         alice = demo.publisher(stack, "Alice", "alpha")
         bob = demo.publisher(stack, "Bob", "beta")
