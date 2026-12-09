@@ -256,6 +256,8 @@ target_link_libraries(my_app PRIVATE patchbay::patchbay)
 
 Set `PATCHBAY_BUILD_TESTS=ON` when configuring Patchbay to enable the admission regression suite. Build the project and use `ctest --test-dir build --output-on-failure` to run it from the source directory.
 
+Set `PATCHBAY_BUILD_ANONYMITY=ON` to build the optional packet scheduler for privacy-sensitive applications. The current extension supplies packet mixing and an independent send clock. The design describes how Patchbay peers will use both for anonymous chat. [Anonymity Extension](ANONYMITY.md)
+
 ### Networked Runtime
 
 Set `PATCHBAY_BUILD_TRANSPORT=ON` to compile the private `patchbay_peer_transport` target with the main build. The standalone probes build that same target. Both entry points support compatible OS packages, a project vcpkg manifest, or preinstalled packages in a centralized vcpkg checkout. [Transport build dependencies](DEPENDENCIES.md#transport-dependencies)

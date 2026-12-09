@@ -1,7 +1,7 @@
 #[[
 build the c++20 in-memory core as a static library and install its public
-headers and cmake package for use by host applications. opt in to the
-private peer transport and admission regression tests independently.
+headers and cmake package for use by host applications. opt in to peer
+transport, anonymity scheduling, and regression tests independently.
 
 Author: Anupam Gupta <mapuna@gmail.com>
 Copyright: Anupam Gupta <mapuna@gmail.com>
@@ -27,6 +27,7 @@ target_include_directories(patchbay PUBLIC
 install(DIRECTORY include/patchbay
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
     FILES_MATCHING PATTERN "*.hpp"
+    PATTERN "anonymity" EXCLUDE
 )
 install(TARGETS patchbay EXPORT patchbay_targets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -48,9 +49,14 @@ install(FILES cmake/patchbay-config.cmake
 option(PATCHBAY_BUILD_TESTS "Build Patchbay regression tests" OFF)
 option(PATCHBAY_BUILD_TRANSPORT "Build the private gRPC peer control transport" OFF)
 option(PATCHBAY_BUILD_PEER_RAFT "Build the optional peer session authority" OFF)
+option(PATCHBAY_BUILD_ANONYMITY "Build the optional anonymity extension" OFF)
 if(PATCHBAY_BUILD_TRANSPORT OR PATCHBAY_BUILD_PEER_RAFT)
     include(cmake/patchbay-grpc.cmake)
     add_subdirectory(src/transport)
+endif()
+
+if(PATCHBAY_BUILD_ANONYMITY)
+    add_subdirectory(src/anonymity)
 endif()
 
 if(PATCHBAY_BUILD_TESTS)
@@ -59,4 +65,11 @@ if(PATCHBAY_BUILD_TESTS)
     target_link_libraries(patchbay_admission_tests PRIVATE patchbay::patchbay)
     add_test(NAME patchbay_admission COMMAND patchbay_admission_tests)
     set_tests_properties(patchbay_admission PROPERTIES TIMEOUT 30)
+    if(PATCHBAY_BUILD_ANONYMITY)
+        add_executable(patchbay_anonymity_tests tests/anonymity.cpp)
+        target_include_directories(patchbay_anonymity_tests PRIVATE src/anonymity)
+        target_link_libraries(patchbay_anonymity_tests PRIVATE patchbay::anonymity)
+        add_test(NAME patchbay_anonymity COMMAND patchbay_anonymity_tests)
+        set_tests_properties(patchbay_anonymity PROPERTIES TIMEOUT 30)
+    endif()
 endif()
