@@ -83,6 +83,7 @@ class Channel {
 public:
     explicit Channel(Socket socket) : connection(std::move(socket)) {}
     [[nodiscard]] bool open( ) const { return !ended; }
+    [[nodiscard]] int  native_handle( ) const { return connection.get( ); }
     void               interrupt( ) const { connection.interrupt( ); }
 
     /* a timeout preserves any partial line for the next read. */

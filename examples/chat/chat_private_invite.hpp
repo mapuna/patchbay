@@ -160,7 +160,8 @@ private:
 
 inline void provision(const std::filesystem::path&                  directory,
                       unsigned int                                  count,
-                      const std::vector<std::vector<unsigned int>>& rooms) {
+                      const std::vector<std::vector<unsigned int>>& rooms,
+                      bool write_gateway_roster = false) {
     if (count < 2 || count > MAX_MEMBERS || rooms.size( ) > MAX_ROOMS) {
         throw std::invalid_argument(
             "private chat requires 2 to 16 devices and up to 16 rooms");
@@ -244,6 +245,16 @@ inline void provision(const std::filesystem::path&                  directory,
                     file.write(SIGNING.public_key);
                 }
             }
+        }
+    }
+    if (write_gateway_roster) {
+        const InviteFile ROSTER(directory / "gateway.roster",
+                                O_WRONLY | O_CREAT | O_EXCL);
+        for (const auto& source : sources) {
+            const auto                 ALIAS = hex(source);
+            std::vector<unsigned char> line(ALIAS.begin( ), ALIAS.end( ));
+            line.push_back('\n');
+            ROSTER.write(line);
         }
     }
 }

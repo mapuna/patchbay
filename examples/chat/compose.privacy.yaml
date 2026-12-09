@@ -1,0 +1,55 @@
+# isolate the terminal, entry, gateway, and workers on separate networks.
+# publish only the entry port and mount the gateway credentials separately.
+#
+# Author: Anupam Gupta <mapuna@gmail.com>
+# Copyright: Anupam Gupta <mapuna@gmail.com>
+
+services:
+  origin:
+    ports: !reset []
+  alpha:
+    ports: !reset []
+  beta:
+    ports: !reset []
+  gamma:
+    ports: !reset []
+  solo:
+    ports: !reset []
+  entry:
+    image: "${CHAT_IMAGE:-ubuntu:24.04}"
+    user: "${CHAT_UID:?set the test user}"
+    init: true
+    read_only: true
+    command: [/demo/chat-entry, "entry-public:9443", "gateway-transit:9444"]
+    ports: ["${CHAT_ENTRY_PUBLISH_ADDRESS:-127.0.0.1}::9443"]
+    volumes:
+      - "${CHAT_BIN:?set the built binary directory}:/demo:ro"
+    networks:
+      client: {aliases: [entry-public]}
+      transit: {}
+  gateway:
+    image: "${CHAT_IMAGE:-ubuntu:24.04}"
+    user: "${CHAT_UID:?set the test user}"
+    init: true
+    read_only: true
+    command: [/demo/chat-gateway, "gateway-transit:9444", "origin:9100",
+              "alpha:9110,beta:9110,gamma:9110", /gateway/gateway.crt,
+              /gateway/gateway.key, /gateway/device-ca.crt,
+              /gateway/gateway.roster, /gateway/devices]
+    volumes:
+      - "${CHAT_BIN:?set the built binary directory}:/demo:ro"
+      - "${CHAT_GATEWAY:?set the gateway credentials directory}:/gateway:ro"
+    networks:
+      transit: {aliases: [gateway-transit]}
+      application: {}
+
+networks:
+  client:
+    enable_ipv4: ${CHAT_PRIVACY_IPV4:-true}
+    enable_ipv6: ${CHAT_PRIVACY_IPV6:-false}
+  transit:
+    internal: true
+    enable_ipv4: ${CHAT_PRIVACY_IPV4:-true}
+    enable_ipv6: ${CHAT_PRIVACY_IPV6:-false}
+  application:
+    internal: true

@@ -16,6 +16,7 @@ A private delivery group is the set of devices that all follow the same publishe
 | Private One-to-One Chat | Any pair of invited devices in the same delivery group can exchange end-to-end encrypted direct messages in both directions. A delivery group can be provisioned without rooms. |
 | Private Group Chat | An invite-only room lets each sender encrypt and sign a message once. All authorized members can open the same ciphertext. Devices outside the room receive the same publisher slots and lack the room keys. |
 | Overlapping Private Rooms | A delivery group can include 2 to 16 devices and up to 16 rooms. A terminal can switch between its rooms and direct conversations without changing its subscriptions. |
+| Private Chat Through an Entry Relay | `--anonymous` takes the entry address and gateway credentials. The origin and workers see the gateway's network address, and the gateway keeps worker names and addresses out of terminal replies. |
 | Viewer Recovery | A terminal can reconnect its viewer to another worker and restore its subscriptions while the process and its publisher remain running. |
 | Private Message Validation | The ratchets accept bounded reordering and reject replays, tampering, and forged room senders. Fresh invitations can exclude a removed member from future room messages. |
 
@@ -102,9 +103,9 @@ In a room, each sender advances a separate message-key chain, encrypts once, and
 
 For each connected publisher, four slots per second carry 4,096 bytes each, encoded as 8,192 hex characters by the text framing. A slot carries an encrypted message, encrypted direct-channel setup, or random cover bytes. Suppose device 1 sends a room message to devices 2 and 3 while device 4 belongs to a different room. All four devices follow the same set of feeds. The cluster sees a slot from device 1's publisher alias. The room and recipient are inside the encryption. The same subscriptions and slot sizes also carry direct messages. This gives conversations cover against passive observation while devices stay connected independently of what they are discussing. If a room contains everyone in the delivery group, observing that group can reveal the room roster.
 
-The terminal connects directly to the origin to publish. The origin sees the client's network address and the publisher alias on that connection. The terminal also connects directly to a serving worker to receive. That worker sees the client's network address, viewer session, and subscribed aliases. An operator with access to both sides can correlate those observations with connection times and retries. Authorized recipients see sender device numbers, and the offline provisioner knows the membership and initial keys. [Publisher and Viewer Connections](chat_client.cpp) · [Terminal Display](chat_private.hpp) · [Invitation Provisioning](chat_private_invite.hpp)
+In the direct LAN mode (`--private`), the terminal connects directly to the origin to publish. The origin sees the client's network address and publisher alias. The terminal connects directly to a serving worker to receive, so that worker sees the client's network address, viewer session, and subscribed aliases. An operator with access to both sides can correlate those observations with connection times and retries. In both private modes, authorized recipients see sender device numbers, and the offline provisioner knows the membership and initial keys. [Publisher and Viewer Connections](chat_client.cpp) · [Terminal Display](chat_private.hpp) · [Invitation Provisioning](chat_private_invite.hpp)
 
-The terminal knows the configured origin and ingress addresses. It learns the serving worker's address and node ID from the admission ticket, dials that address, and displays the worker's name. Publisher registration returns the publisher's assigned worker, and subscription route replies name the source owner. These values are visible in the application protocol even when a terminal hides a diagnostic from view. [Admission Ticket](chat_wire.hpp) · [Worker Replies](chat_node.cpp)
+The direct LAN terminal knows the configured origin and ingress addresses. It learns the serving worker's address and node ID from the admission ticket, dials that address, and displays the worker's name. Publisher registration returns the publisher's assigned worker, and subscription route replies name the source owner. These values are visible in the application protocol even when a terminal hides a diagnostic from view. The split-entry deployment changes who can see these fields. [Admission Ticket](chat_wire.hpp) · [Worker Replies](chat_node.cpp) · [Network Anonymity and Hidden Workers](#network-anonymity-and-hidden-workers)
 
 The private terminal and the application services use the example's trusted network. Workers authenticate one another with mutual TLS. The privacy model assumes honest forwarding, confidential invitations, and uncompromised terminals.
 
@@ -130,20 +131,67 @@ For an interactive IPv6-only deployment, set `CHAT_ORIGIN_PUBLISH_ADDRESS` and `
 
 The public suite runs nine Compose scenarios across the three address configurations. Each includes a single-worker terminal run, a coordinator cluster, and a peer cluster. The cluster scenarios check that Alice’s publishing and viewing can land on different workers, that two viewers share a relay, and that revoking Bob’s subscription leaves Carol’s delivery intact. The script removes the viewer worker from the application network and checks that the terminal reconnects through a different worker, restores its subscriptions and continues receiving the original upstream. It also isolates Alice’s source owner from the authority while keeping its origin connection intact. The origin log shows the old attempt close before the new owner opens a distinct stream instance. CTest checks that a stalled reader overruns its bounded queue while a fast reader continues. [Public Compose Suite](run_demo.py) · [Chat State Tests](chat_state_test.cpp)
 
+## Network Anonymity and Hidden Workers
+
+An entry relay accepts terminal connections and forwards each byte stream to one configured gateway. The terminal and gateway authenticate each other through the relay using TLS 1.3 with ML-KEM-768 for key establishment and ML-DSA-65 certificates. The relay sees the terminal's network address and the gateway's address. The gateway sees the relay's address, authenticates an enrolled device, and manages its publisher and viewer connections to the cluster. The origin and workers see the gateway's connections. Worker addresses, tickets, route replies, and registration diagnostics stay on the gateway side. [Entry Relay](chat_entry.cpp) · [TLS Policy](chat_privacy_tls.hpp) · [Chat Gateway](chat_gateway.cpp)
+
+Suppose Alice, Bob, Carol, and Dan use the same entry relay. Alice sends Bob a direct message inside her usual fixed-size slot. The relay forwards the TLS bytes without seeing Alice's publisher alias. The gateway sees the alias and the slot, and Bob's terminal has the chat key that opens the message. Carol and Dan receive slots from the same publishers on the same schedule. If Bob's viewer worker fails, the gateway admits Bob's viewer to another worker and restores all of its subscriptions. Bob keeps the same connection to the entry and receives cover for missing slots during the interruption. Messages missed during a worker outage are lost.
+
+In steady state the terminal sends one 4,096-byte slot every 250 ms. At each tick the gateway sends one slot per publisher, in the order recorded at provisioning. A feed with no slot ready gets fresh random cover bytes. The gateway holds at most four pending slots per feed and discards stale slots. These sizes describe application records. Congestion, scheduling, and TLS framing affect packets observed on the network. [Gateway Protocol](chat_privacy_protocol.hpp)
+
+The gateway uses a device's enrolled certificate and the roster to identify its publisher and feeds. The roster lists the delivery group's aliases. Room membership and room or direct-message keys stay in the invitations handed to the terminals. The gateway authenticates the same device certificate across connections, so it can associate repeat connections with that device's alias. The entry sees client IP addresses and timing. Deploy the entry and gateway under separate operators and keep the origin and worker endpoints off the client network. Colluding operators, an observer who sees both links, and active delays or interruptions can still correlate connections.
+
+The terminal closes the private session when the entry, gateway, or publisher connection is lost. It reports a generic error and leaves cluster connections to the gateway. Restart with a fresh invitation. `--private` remains available for the direct LAN deployment and must be chosen explicitly.
+
+### Split-Entry Setup
+
+Build with `-DPATCHBAY_CHAT_PRIVATE=ON`. The example adds `chat-entry` and `chat-gateway`. The commands below generate short-lived certificates, a gateway roster, and four invitations for a local demo. Use the `openssl` executable from central vcpkg for the ML-DSA certificates. The `signer` directory contains CA keys. Keep it off the entry, gateway, and terminal machines. The `gateway` directory contains the gateway credentials, the device CA certificate, the public device certificates, and the alias roster. Give each device only its own `deviceN` directory.
+
+```sh
+export CHAT_BIN="$PWD/build/chat"
+export CHAT_UID="$(id -u):$(id -g)"
+export CHAT_MODE=peer
+export CHAT_CERTS="$PWD/build/private-deployment/workers"
+export CHAT_GATEWAY="$PWD/build/private-deployment/gateway"
+python3 examples/chat/run_anonymous_demo.py --bin "$CHAT_BIN" \
+  --openssl "$VCPKG_ROOT/installed/x64-linux/tools/openssl/openssl" \
+  --prepare "$PWD/build/private-deployment"
+
+docker compose -f examples/chat/compose.yaml -f examples/chat/compose.privacy.yaml \
+  up -d origin alpha beta gamma entry gateway
+docker compose -f examples/chat/compose.yaml -f examples/chat/compose.privacy.yaml \
+  port entry 9443
+```
+
+The port command prints the entry address. Use that address in the terminal command below. The gateway name is checked against the gateway certificate. The terminal dials the entry address, so this certificate name needs no client-side DNS record. Use each device's own files in a separate terminal. For separate operators, configure the entry with only the gateway transit endpoint. Configure the gateway with the internal origin and the exact advertised application endpoints for all eligible workers.
+
+```sh
+device="$PWD/build/private-deployment/device1"
+build/chat/chat --anonymous ENTRY-ADDRESS gateway.chat.test \
+  "$device/gateway-ca.crt" "$device/device.crt" "$device/device.key" \
+  "$device/chat.invite"
+```
+
+The privacy override publishes only the entry port. It places the entry and gateway on a transit network and gives the gateway access to the worker application network. The workers continue to use a separate authority network. Run `down` with the same two Compose files to stop the deployment. For a two-host deployment, allow remote terminals to reach the entry port and keep the origin and workers on private networks. [Compose Privacy Override](compose.privacy.yaml)
+
+### Split-Entry Tests
+
+The test suite starts four terminals, the entry, the gateway, a publisher origin, and three workers. It checks the socket peer addresses at each hop, sends room and direct messages, removes a viewer worker, and checks delivery after failover through the same entry connection. It also checks TLS identity, device enrollment, record boundaries, and a disconnected gateway. [Split-Entry Test Suite](run_anonymous_demo.py)
+
+```sh
+python3 examples/chat/run_anonymous_demo.py --bin build/chat \
+  --openssl "$VCPKG_ROOT/installed/x64-linux/tools/openssl/openssl" \
+  --ip-family ipv4 --ip-family ipv6 --ip-family dual
+```
+
 ## Chat Roadmap
-
-### Network Anonymity and Hidden Workers
-
-The first priority after 0.5.0 is to hide client network addresses from the origin and workers, and to hide worker addresses and identities from terminals. A deployment test will check both directions. The origin and workers should see a relay endpoint in place of the client's network address. The terminal should work through a public entry endpoint, including after viewer failover, without receiving a worker address or ID in a ticket, route reply, or diagnostic. The design will specify which relays can correlate these connections and which forms of operator collusion and active traffic analysis the design addresses.
-
-### Other Open Scenarios
 
 | Scenario | Work Remaining |
 | --- | --- |
 | Live Private Membership | Join or leave a running room, add a device, revoke an invitation, and rekey online after a roster change. Chat 0.5.0 uses fresh invitations for a new roster. |
 | Offline and Durable Chat | Store and forward messages, retain history, send delivery receipts, and resume after a terminal restart. Losing the publisher connection ends private publication. |
 | Additional Chat Features | Direct messages across delivery groups, public encrypted rooms, accounts with linked devices, attachments, voice, and video. |
-| Deployment Qualification | Internet-facing client admission, independent review of the private chat format, a physical two-host private-chat VPN run, Android and BLE, and performance benchmarking. The private test results come from the trusted Compose networks described above. |
+| Deployment Qualification | Internet-facing abuse controls and operational qualification, independent review of the private chat format, a physical two-host private-chat VPN run, Android and BLE, and performance benchmarking. The private test results come from the Compose networks described above. |
 
 ## Multiple Linux Hosts
 
@@ -282,7 +330,9 @@ Verify the TLS and chat steps from each participating DMZ before testing an outa
 | [chat_ratchet.hpp](chat_ratchet.hpp), [chat_group_ratchet.hpp](chat_group_ratchet.hpp), [chat_ratchet_crypto.hpp](chat_ratchet_crypto.hpp) | Advance direct and room message keys using OpenSSL and libsodium primitives. |
 | [chat_state_test.cpp](chat_state_test.cpp), [run_demo.py](run_demo.py), [compose.yaml](compose.yaml) | Exercise wire framing, slow readers, placement, relay sharing, revocation, reconnect and source handoff. |
 | [chat_ratchet_test.cpp](chat_ratchet_test.cpp), [run_private_demo.py](run_private_demo.py) | Exercise the private ratchets, room and direct delivery, and viewer recovery. |
-| [CMakeLists.txt](CMakeLists.txt) | Builds the three executables and their tests against the installed cluster package. |
+| [chat_entry.cpp](chat_entry.cpp), [chat_gateway.cpp](chat_gateway.cpp), [chat_privacy_backend.hpp](chat_privacy_backend.hpp) | Forward authenticated TLS through the entry and keep placement, subscriptions, and worker recovery behind the gateway. |
+| [run_anonymous_demo.py](run_anonymous_demo.py), [compose.privacy.yaml](compose.privacy.yaml) | Provision and test the isolated entry, gateway, and worker networks. |
+| [CMakeLists.txt](CMakeLists.txt) | Builds the example and its tests against the installed cluster package. |
 
 ## Versioning
 

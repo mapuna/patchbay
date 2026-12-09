@@ -19,19 +19,14 @@ from run_demo import Demo, certificates, subscribe, wait_for
 
 
 @contextmanager
-def client(demo, device, publish, view):
+def client(demo, device, arguments):
     command = [
         *demo.compose,
         "exec",
         "-T",
         f"device{device}",
         "/demo/chat",
-        "--private",
-        "origin:9100",
-        "beta:9110,alpha:9110",
-        f"/invite/{device}.invite",
-        publish,
-        view,
+        *arguments,
     ]
     with subprocess.Popen(
         command,
@@ -44,6 +39,7 @@ def client(demo, device, publish, view):
         class Client:
             def __init__(self):
                 self.output = bytearray()
+                self.exit_code = 0
 
             def send(self, text):
                 child.stdin.write(text.encode())
@@ -66,11 +62,18 @@ def client(demo, device, publish, view):
 
                 wait_for(received, f"device {device} did not display {text}")
 
+            def expect_disconnect(self):
+                self.exit_code = 1
+                assert child.wait(timeout=15) == self.exit_code
+                self.output.extend(child.stdout.read())
+                assert b"private gateway disconnected" in self.output
+
         terminal = Client()
         try:
             yield terminal
-            terminal.send("/quit\n")
-            assert child.wait(timeout=10) == 0
+            if terminal.exit_code == 0:
+                terminal.send("/quit\n")
+            assert child.wait(timeout=10) == terminal.exit_code
         finally:
             if child.poll() is None:
                 child.kill()
@@ -114,7 +117,20 @@ def exercise(binary, root, mode, family):
         demo.start("alpha", "beta", "gamma")
         demo.command("up", "-d", *devices)
         alice, bob, carol, dan = [
-            stack.enter_context(client(demo, number, publish, view))
+            stack.enter_context(
+                client(
+                    demo,
+                    number,
+                    [
+                        "--private",
+                        "origin:9100",
+                        "beta:9110,alpha:9110",
+                        f"/invite/{number}.invite",
+                        publish,
+                        view,
+                    ],
+                )
+            )
             for number, (publish, view) in enumerate(
                 (
                     ("alpha", "alpha"),

@@ -21,6 +21,8 @@
 
 #include "chat_socket.hpp"
 #ifdef PATCHBAY_CHAT_PRIVATE
+#include "chat_privacy_protocol.hpp"
+#include "chat_privacy_tls.hpp"
 #include "chat_private.hpp"
 #endif
 
@@ -298,9 +300,15 @@ private:
 #ifdef PATCHBAY_CHAT_PRIVATE
 
 void provision_private(std::span<char*> args) {
+    const bool GATEWAY_ROSTER =
+        args.size( ) > 2 && std::string_view(args[2]) == "--gateway-roster";
+    if (GATEWAY_ROSTER) {
+        args = args.subspan(1);
+    }
     if (args.size( ) < 4) {
         throw std::invalid_argument(
-            "usage: chat --provision DIRECTORY DEVICES [ROOM-MEMBERS ...]");
+            "usage: chat --provision [--gateway-roster] DIRECTORY DEVICES "
+            "[ROOM-MEMBERS ...]");
     }
     const auto COUNT = parse_unsigned(args[3]);
     if (!COUNT || *COUNT < 2 || *COUNT > private_chat::MAX_MEMBERS) {
@@ -319,7 +327,138 @@ void provision_private(std::span<char*> args) {
         std::ranges::sort(room);
     }
     ::umask(S_IRWXG | S_IRWXO);
-    private_chat::provision(args[2], static_cast<unsigned int>(*COUNT), rooms);
+    private_chat::provision(args[2], static_cast<unsigned int>(*COUNT), rooms,
+                            GATEWAY_ROSTER);
+}
+
+[[nodiscard]] bool anonymous_slots(const std::stop_token&    stop,
+                                   const privacy::TlsStream& stream,
+                                   private_chat::Chat&       chat) {
+    std::vector<unsigned char> bundle(chat.sources( ).size( ) *
+                                      PRIVATE_SLOT_BYTES);
+    auto                       next = Clock::now( );
+    while (!stop.stop_requested( )) {
+        const auto CELL = privacy::decode_cell(chat.slot( ));
+        if (!CELL || !stream.write(*CELL, Clock::now( ) + IO_TIMEOUT) ||
+            !stream.read(bundle, Clock::now( ) + IO_TIMEOUT)) {
+            return stop.stop_requested( );
+        }
+        auto cells = std::span<const unsigned char>(bundle);
+        for (const auto& alias : chat.sources( )) {
+            const auto CELL_BYTES = cells.first<PRIVATE_SLOT_BYTES>( );
+            chat.receive({"MESSAGE", alias, privacy::encode_cell(CELL_BYTES)});
+            cells = cells.subspan<PRIVATE_SLOT_BYTES>( );
+        }
+        next += privacy::TICK;
+        if (next + privacy::TICK < Clock::now( )) {
+            next = Clock::now( );
+        }
+        std::this_thread::sleep_until(next);
+    }
+    return true;
+}
+
+void anonymous_input(private_chat::Chat&      chat,
+                     const std::atomic<bool>& failed) {
+    std::array<char, MAX_MESSAGE_BYTES> buffer{ };
+    std::string                         line;
+    bool                                too_long = false;
+    while (!failed) {
+        if (!socket_ready(STDIN_FILENO, POLLIN,
+                          Clock::now( ) + POLL_INTERVAL)) {
+            continue;
+        }
+        const auto READ = ::read(STDIN_FILENO, buffer.data( ), buffer.size( ));
+        if (READ <= 0) {
+            if (READ < 0 && errno == EINTR) {
+                continue;
+            }
+            if (READ == 0 && !too_long && !line.empty( ) && line != "/quit") {
+                chat.input(line);
+            }
+            return;
+        }
+        for (const char BYTE :
+             std::span(buffer).first(static_cast<std::size_t>(READ))) {
+            if (BYTE == '\n') {
+                if (line == "/quit" && !too_long) {
+                    return;
+                }
+                if (too_long) {
+                    std::osyncstream(std::cout)
+                        << "Private message rejected by text limit.\n"
+                        << std::flush;
+                } else if (!line.empty( )) {
+                    chat.input(line);
+                }
+                line.clear( );
+                too_long = false;
+            } else if (line.size( ) < MAX_MESSAGE_BYTES) {
+                line.push_back(BYTE);
+            } else {
+                too_long = true;
+            }
+        }
+    }
+}
+
+void run_anonymous(std::span<char*> args) {
+    enum Argument : std::uint8_t {
+        PROGRAM,
+        OPTION,
+        ENTRY,
+        NAME,
+        CA,
+        CERTIFICATE_FILE,
+        KEY_FILE,
+        INVITE,
+        ARGC
+    };
+    if (args.size( ) != ARGC) {
+        throw std::invalid_argument(
+            "usage: chat --anonymous ENTRY GATEWAY-NAME GATEWAY-CA DEVICE-CERT "
+            "DEVICE-KEY INVITE");
+    }
+    privacy::ignore_sigpipe( );
+    const auto TLS =
+        privacy::tls_context({.ca          = args[CA],
+                              .certificate = args[CERTIFICATE_FILE],
+                              .key         = args[KEY_FILE]},
+                             false);
+    const auto ENTRY_SOCKET = dial(args[ENTRY]);
+    if (!ENTRY_SOCKET) {
+        throw std::runtime_error("could not connect to private entry");
+    }
+    const privacy::TlsStream STREAM(TLS, ENTRY_SOCKET->native_handle( ));
+    if (!STREAM.connect(args[NAME])) {
+        throw std::runtime_error("could not authenticate private gateway");
+    }
+    private_chat::Chat chat(private_chat::load_invite(args[INVITE]));
+    const auto PROOF = privacy::prove_cohort(chat.source( ), chat.sources( ));
+    std::array<unsigned char, privacy::READY.size( )> ready{ };
+    if (!STREAM.write(PROOF, Clock::now( ) + IO_TIMEOUT) ||
+        !STREAM.read(ready, Clock::now( ) + STARTUP_LIMIT + IO_TIMEOUT) ||
+        ready != privacy::READY) {
+        throw std::runtime_error("private gateway could not start the session");
+    }
+    std::atomic<bool> failed = false;
+    std::jthread      network([&](const std::stop_token& stop) {
+        try {
+            failed = !anonymous_slots(stop, STREAM, chat);
+        } catch (const std::exception&) {
+            failed = !stop.stop_requested( );
+        }
+    });
+    std::cout << "Private gateway connected. Use /rooms, /room NUMBER, /dm "
+                 "DEVICE, or /quit.\n"
+              << std::flush;
+    anonymous_input(chat, failed);
+    network.request_stop( );
+    ENTRY_SOCKET->interrupt( );
+    network.join( );
+    if (failed) {
+        throw std::runtime_error("private gateway disconnected");
+    }
 }
 
 void publish_private_slots(const std::stop_token& stop, Channel& publisher,
@@ -399,6 +538,10 @@ void run(std::span<char*> args) {
     }
     if (args.size( ) > 1 && std::string_view(args[1]) == "--private") {
         run_private(args);
+        return;
+    }
+    if (args.size( ) > 1 && std::string_view(args[1]) == "--anonymous") {
+        run_anonymous(args);
         return;
     }
 #endif
