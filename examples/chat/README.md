@@ -24,7 +24,7 @@ A private delivery group is the set of devices that all follow the same publishe
 
 ## Build
 
-Chat example 0.5.0 requires exactly Patchbay 0.4.0 with its cluster component. Build and install that library, then configure the chat separately against the install prefix. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
+Chat example 0.6.0 requires exactly Patchbay 0.4.0 with its cluster component. Build and install that library, then configure the chat separately against the install prefix. For mixnet mode, build the SDK from the chat 0.6.0 checkout with its optional anonymity component. The example requires Linux, CMake, C++20 and the same dependency toolchain as the installed library.
 
 ```sh
 cmake -S . -B build/patchbay \
@@ -76,7 +76,7 @@ To run in coordinator mode, stop the deployment, set `CHAT_MODE=coordinator` and
 
 ## Private Chat
 
-Build the same example with `-DPATCHBAY_CHAT_PRIVATE=ON` in the chat CMake command above. The private client requires libsodium and OpenSSL 3.5 or later from the central vcpkg toolchain. The origin and workers use the same commands as the public demo. Use the origin and worker binaries from chat 0.5.0 so they can carry the larger private slots.
+Build the same example with `-DPATCHBAY_CHAT_PRIVATE=ON` in the chat CMake command above. The private client requires libsodium and OpenSSL 3.5 or later from the central vcpkg toolchain. The origin and workers use the same commands as the public demo and accept the larger private slots introduced in chat 0.5.0.
 
 Choose a device to provision invitations away from the cluster. The command below creates four one-use invitations in a new directory. The first room contains devices 1, 2, and 3. The second contains devices 2 and 4. Every pair of devices in this delivery group can also exchange direct messages.
 
@@ -283,9 +283,10 @@ python3 -B examples/chat/run_mix_demo.py --binary "$CHAT_BIN" \
 
 | Scenario | Work Remaining |
 | --- | --- |
-| Live Private Membership | Join or leave a running room, add a device, revoke an invitation, and rekey online after a roster change. Chat 0.5.0 uses fresh invitations for a new roster. |
+| Live Private Membership | Join or leave a running room, add a device, revoke an invitation, and rekey online after a roster change. A roster change currently requires fresh invitations. |
 | Offline and Durable Chat | Store and forward messages, retain history, send delivery receipts, and resume after a terminal restart. Losing the publisher connection ends private publication. |
 | Additional Chat Features | Direct messages across delivery groups, public encrypted rooms, accounts with linked devices, attachments, voice, and video. |
+| Traffic Correlation and Nym Comparison | Compare Patchbay's mixnet with Nym under matched workloads and the same observer model. Use direct and peer-hopping chat as baselines. Measure sender–recipient matching accuracy, delay, loss, and idle and active bandwidth. [Evaluation Plan](../../ANONYMITY.md#build-and-qualification) |
 | Deployment Qualification | Internet-facing abuse controls and operational qualification, independent review of the private chat format, a physical two-host private-chat VPN run, Android and BLE, and performance benchmarking. The private test results come from the Compose networks described above. |
 
 ## Multiple Linux Hosts
@@ -433,4 +434,6 @@ Verify the TLS and chat steps from each participating DMZ before testing an outa
 
 ## Versioning
 
-Chat 0.5.0 starts the example's independent release series at tag `chat-v0.5.0`. It adds optional private rooms, one-to-one messages, and cover traffic over Patchbay 0.4.0. The invitation and slot formats have their own versions. Patchbay worker connections use peer protocol 2.
+Chat 0.6.0 (`chat-v0.6.0`) adds the split-entry relay, randomized peer hopping, and the optional Patchbay mixnet. It requires Patchbay 0.4.0, whose workers use peer protocol 2. The mixnet uses its own packet format.
+
+Chat 0.5.0 (`chat-v0.5.0`) started the example's independent release series with private rooms, one-to-one messages, and cover traffic. The invitation and slot formats have their own versions.
