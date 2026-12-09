@@ -36,11 +36,13 @@ struct Member {
 };
 
 struct Configuration {
-    ClusterOptions      cluster;
-    ClusterTls          tls;
-    std::string         origin;
-    std::string         chat_listener;
-    std::vector<Member> members;
+    ClusterOptions                     cluster;
+    ClusterTls                         tls;
+    std::string                        origin;
+    std::string                        chat_listener;
+    std::vector<Member>                members;
+    bool                               peer_hopping = false;
+    std::map<std::string, std::string> peer_origins;
 };
 
 [[nodiscard]] Member parse_member(std::string_view specification) {
@@ -125,11 +127,24 @@ struct Configuration {
                      .private_key       = read_pem(PEM / (NAME + ".key")),
                      .certificate_chain = read_pem(PEM / (NAME + ".crt"))};
     config.origin = args[ORIGIN];
+    // read deployment configuration before constructing the cluster.
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    if (const char* const PRIVACY = std::getenv("CHAT_PRIVACY_MODE")) {
+        config.peer_hopping = std::string_view(PRIVACY) == "peer-hopping";
+    }
 
     std::vector<ClusterVoter> voters;
     for (const char* const SPECIFICATION : args.subspan(FIRST_MEMBER)) {
         const auto& member =
             config.members.emplace_back(parse_member(SPECIFICATION));
+        if (config.peer_hopping) {
+            static_cast<void>(parse_tcp_endpoint(member.chat_address));
+            const auto SEPARATOR = member.chat_address.rfind(':');
+            config.peer_origins.emplace(
+                member.node.value,
+                member.chat_address.substr(0, SEPARATOR + 1) +
+                    std::string(parse_tcp_endpoint(config.origin).port));
+        }
         cluster.endpoints.push_back(
             {.node              = member.node,
              .address           = member.control_address,
@@ -139,12 +154,17 @@ struct Configuration {
                           .id = static_cast<std::int32_t>(voters.size( ) + 1)});
         if (member.node.value == NAME) {
             config.chat_listener =
-                "*:" +
-                std::string(parse_tcp_endpoint(member.chat_address).port);
-            // grpc's wildcard listener covers both ip families.
+                config.peer_hopping
+                    ? member.chat_address
+                    : "*:" + std::string(
+                                 parse_tcp_endpoint(member.chat_address).port);
+            // the ordinary chat uses a wildcard for both ip families.
             cluster.listener =
-                "[::]:" +
-                std::string(parse_tcp_endpoint(member.control_address).port);
+                config.peer_hopping
+                    ? member.control_address
+                    : "[::]:" +
+                          std::string(
+                              parse_tcp_endpoint(member.control_address).port);
         }
     }
     if (config.chat_listener.empty( )) {
@@ -267,7 +287,7 @@ class Node {
 public:
     explicit Node(Configuration configuration)
         : config(std::move(configuration)),
-          media(config.origin),
+          media(config.origin, config.peer_origins),
           core(config.cluster, config.tls, media.relay_host( )) {}
 
     void run( ) {
@@ -651,6 +671,13 @@ private:
         if (verb == "PING" && SIZE == 1) {
             static_cast<void>(
                 socket.write({"READY", config.cluster.local.node_id.value}));
+        } else if (config.peer_hopping && verb == "SPEND" && SIZE == 2 &&
+                   FRAME->at(1).size( ) == MAX_NAME_BYTES &&
+                   name_is_valid(FRAME->at(1))) {
+            const auto RESULT = core.register_source(
+                {.value = FRAME->at(1)}, operation_id( ), "spent-chat-grant");
+            static_cast<void>(socket.write(
+                {RESULT.status == CoreStatus::APPLIED ? "SPENT" : "DENIED"}));
         } else if (verb == "BIND") {
             viewer(socket, *FRAME);
         } else if (verb == "RETIRE" && SIZE == 2 &&

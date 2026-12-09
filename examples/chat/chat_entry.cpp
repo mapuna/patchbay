@@ -114,6 +114,44 @@ void forward(int terminal, int gateway) {
 
 void run(std::span<char*> args) {
     constexpr std::size_t ARGUMENT_COUNT = 3;
+    if (args.size( ) > ARGUMENT_COUNT &&
+        std::string_view(args[1]) == "--peers") {
+        constexpr std::size_t FIRST_DESTINATION = 4;
+        if (args.size( ) <= FIRST_DESTINATION) {
+            throw std::invalid_argument(
+                "usage: chat-entry --peers LISTEN OPERATOR OPERATOR,ADDRESS "
+                "[...]");
+        }
+        const std::string_view   OPERATOR(args[3]);
+        std::vector<std::string> peers;
+        for (const auto* specification : args.subspan(FIRST_DESTINATION)) {
+            const std::string_view PEER(specification);
+            const auto             COMMA = PEER.find(',');
+            if (COMMA == std::string_view::npos ||
+                !name_is_valid(PEER.substr(0, COMMA)) ||
+                PEER.substr(0, COMMA) == OPERATOR || peers.size( ) >= 255) {
+                throw std::invalid_argument("invalid or local peer operator");
+            }
+            const auto ADDRESS = PEER.substr(COMMA + 1);
+            static_cast<void>(parse_tcp_endpoint(ADDRESS));
+            if (std::ranges::find(peers, ADDRESS) != peers.end( )) {
+                throw std::invalid_argument("duplicate peer route");
+            }
+            peers.emplace_back(ADDRESS);
+        }
+        serve(args[2], [&](Channel& terminal) {
+            const int     FD      = terminal.native_handle( );
+            unsigned char ordinal = 0;
+            if (socket_ready(FD, POLLIN, Clock::now( ) + IO_TIMEOUT) &&
+                ::recv(FD, &ordinal, sizeof(ordinal), 0) == sizeof(ordinal) &&
+                ordinal < peers.size( )) {
+                if (const auto PEER = dial(peers.at(ordinal))) {
+                    forward(FD, PEER->native_handle( ));
+                }
+            }
+        });
+        return;
+    }
     if (args.size( ) != ARGUMENT_COUNT) {
         throw std::invalid_argument("usage: chat-entry LISTEN GATEWAY");
     }

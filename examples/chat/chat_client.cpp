@@ -21,6 +21,7 @@
 
 #include "chat_socket.hpp"
 #ifdef PATCHBAY_CHAT_PRIVATE
+#include "chat_peer_terminal.hpp"
 #include "chat_privacy_protocol.hpp"
 #include "chat_privacy_tls.hpp"
 #include "chat_private.hpp"
@@ -358,8 +359,9 @@ void provision_private(std::span<char*> args) {
     return true;
 }
 
-void anonymous_input(private_chat::Chat&      chat,
-                     const std::atomic<bool>& failed) {
+void anonymous_input(
+    private_chat::Chat& chat, const std::atomic<bool>& failed,
+    const std::function<bool(std::string_view)>& command = { }) {
     std::array<char, MAX_MESSAGE_BYTES> buffer{ };
     std::string                         line;
     bool                                too_long = false;
@@ -374,7 +376,9 @@ void anonymous_input(private_chat::Chat&      chat,
                 continue;
             }
             if (READ == 0 && !too_long && !line.empty( ) && line != "/quit") {
-                chat.input(line);
+                if (!command || !command(line)) {
+                    chat.input(line);
+                }
             }
             return;
         }
@@ -388,7 +392,7 @@ void anonymous_input(private_chat::Chat&      chat,
                     std::osyncstream(std::cout)
                         << "Private message rejected by text limit.\n"
                         << std::flush;
-                } else if (!line.empty( )) {
+                } else if (!line.empty( ) && (!command || !command(line))) {
                     chat.input(line);
                 }
                 line.clear( );
@@ -399,6 +403,81 @@ void anonymous_input(private_chat::Chat&      chat,
                 too_long = true;
             }
         }
+    }
+}
+
+void run_peer_hopping(std::span<char*> args) {
+    enum Argument : std::uint8_t {
+        PROGRAM,
+        OPTION,
+        ENTRIES,
+        NAME,
+        CA,
+        WALLET,
+        INVITE,
+        ARGC
+    };
+    if (args.size( ) != ARGC) {
+        throw std::invalid_argument(
+            "usage: chat --anonymous ENTRIES PEER-NAME PEER-CA GRANTS INVITE");
+    }
+    privacy::ignore_sigpipe( );
+    private_chat::initialize( );
+    const auto ENTRIES_LIST = privacy::load_entries(args[ENTRIES]);
+    const auto TLS          = privacy::tls_context(
+        {.ca = args[CA], .certificate = nullptr, .key = nullptr}, false,
+        privacy::PrivacyTransport::PEER_HOPPING);
+    private_chat::Chat chat(private_chat::load_invite(args[INVITE]));
+    auto wallet = privacy::load_wallet(args[WALLET], chat.sources( ).size( ));
+    privacy::Hops              hops;
+    const privacy::PeerSession SESSION{
+        .entries       = ENTRIES_LIST,
+        .context       = TLS,
+        .name          = args[NAME],
+        .chat          = chat,
+        .hops          = hops,
+        .serve_seconds = privacy::seconds_setting("CHAT_HOP_SECONDS", 60),
+        .entry_seconds = privacy::seconds_setting("CHAT_ENTRY_HOP_SECONDS", 0)};
+    const auto ENTRY =
+        randombytes_uniform(static_cast<unsigned int>(ENTRIES_LIST.size( )));
+    std::atomic<bool> failed = false;
+    const auto        START  = [&](const std::stop_token&            stop,
+                           std::vector<privacy::ClientGrant> grants,
+                           privacy::Role                     role) {
+        try {
+            privacy::run_role(SESSION, stop, std::move(grants), role, ENTRY);
+        } catch (const std::exception&) {
+            if (!stop.stop_requested( )) {
+                failed = true;
+            }
+        }
+    };
+    std::jthread publisher(START, std::move(wallet.publisher),
+                           privacy::Role::PUBLISHER);
+    std::jthread viewer(START, std::move(wallet.viewer), privacy::Role::VIEWER);
+    std::osyncstream(std::cout) << "Peer hopping. Use /rooms, /room NUMBER, "
+                                   "/dm DEVICE, /hop publisher, "
+                                   "/hop viewer, /hop entry, or /quit.\n"
+                                << std::flush;
+    anonymous_input(chat, failed, [&hops](std::string_view line) {
+        if (line == "/hop publisher") {
+            ++hops.publisher;
+        } else if (line == "/hop viewer") {
+            ++hops.viewer;
+        } else if (line == "/hop entry") {
+            ++hops.entry;
+        } else {
+            return false;
+        }
+        return true;
+    });
+    publisher.request_stop( );
+    viewer.request_stop( );
+    publisher.join( );
+    viewer.join( );
+    if (failed) {
+        throw std::runtime_error(
+            "peer hopping could not keep the private session open");
     }
 }
 
@@ -541,6 +620,18 @@ void run(std::span<char*> args) {
         return;
     }
     if (args.size( ) > 1 && std::string_view(args[1]) == "--anonymous") {
+        // read deployment configuration before starting any session threads.
+        // NOLINTNEXTLINE(concurrency-mt-unsafe)
+        if (const char* const MODE = std::getenv("CHAT_PRIVACY_MODE")) {
+            if (std::string_view(MODE) == "peer-hopping") {
+                run_peer_hopping(args);
+                return;
+            }
+            if (std::string_view(MODE) != "split-proxy") {
+                throw std::invalid_argument(
+                    "CHAT_PRIVACY_MODE must be split-proxy or peer-hopping");
+            }
+        }
         run_anonymous(args);
         return;
     }

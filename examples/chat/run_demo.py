@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 WAIT = 20
 
 
-def certificates(directory):
+def certificates(directory, names=("solo", "alpha", "beta", "gamma")):
     """Issue local test certificates for the worker DNS names."""
 
     def openssl(*args):
@@ -42,7 +42,7 @@ def certificates(directory):
         "-out",
         "root.crt",
     )
-    for name in ("solo", "alpha", "beta", "gamma"):
+    for name in names:
         extensions = directory / f"{name}.ext"
         extensions.write_text(
             f"subjectAltName=DNS:{name}-raft\nextendedKeyUsage=serverAuth,clientAuth\n"

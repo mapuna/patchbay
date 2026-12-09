@@ -17,6 +17,7 @@ A private delivery group is the set of devices that all follow the same publishe
 | Private Group Chat | An invite-only room lets each sender encrypt and sign a message once. All authorized members can open the same ciphertext. Devices outside the room receive the same publisher slots and lack the room keys. |
 | Overlapping Private Rooms | A delivery group can include 2 to 16 devices and up to 16 rooms. A terminal can switch between its rooms and direct conversations without changing its subscriptions. |
 | Private Chat Through an Entry Relay | `--anonymous` takes the entry address and gateway credentials. The origin and workers see the gateway's network address, and the gateway keeps worker names and addresses out of terminal replies. |
+| Randomized Peer Hopping | With `CHAT_PRIVACY_MODE=peer-hopping`, the same private terminal moves its publisher and viewer independently among four eligible peers. Each peer can accept entries and serve attachments. |
 | Viewer Recovery | A terminal can reconnect its viewer to another worker and restore its subscriptions while the process and its publisher remain running. |
 | Private Message Validation | The ratchets accept bounded reordering and reject replays, tampering, and forged room senders. Fresh invitations can exclude a removed member from future room messages. |
 
@@ -133,6 +134,8 @@ The public suite runs nine Compose scenarios across the three address configurat
 
 ## Network Anonymity and Hidden Workers
 
+Set `CHAT_PRIVACY_MODE=split-proxy` or `CHAT_PRIVACY_MODE=peer-hopping` before running `bash examples/chat/deploy_private_chat.sh`. The command selects the Compose topology from the environment. The terminal uses the same variable to select the attachment protocol. Split proxy is the default. To switch an existing Compose project, run `down` with its current mode and then start it with the new mode. Use different Compose project names to run both at once. [Peer Hopping](#randomized-peer-hopping)
+
 An entry relay accepts terminal connections and forwards each byte stream to one configured gateway. The terminal and gateway authenticate each other through the relay using TLS 1.3 with ML-KEM-768 for key establishment and ML-DSA-65 certificates. The relay sees the terminal's network address and the gateway's address. The gateway sees the relay's address, authenticates an enrolled device, and manages its publisher and viewer connections to the cluster. The origin and workers see the gateway's connections. Worker addresses, tickets, route replies, and registration diagnostics stay on the gateway side. [Entry Relay](chat_entry.cpp) · [TLS Policy](chat_privacy_tls.hpp) · [Chat Gateway](chat_gateway.cpp)
 
 Suppose Alice, Bob, Carol, and Dan use the same entry relay. Alice sends Bob a direct message inside her usual fixed-size slot. The relay forwards the TLS bytes without seeing Alice's publisher alias. The gateway sees the alias and the slot, and Bob's terminal has the chat key that opens the message. Carol and Dan receive slots from the same publishers on the same schedule. If Bob's viewer worker fails, the gateway admits Bob's viewer to another worker and restores all of its subscriptions. Bob keeps the same connection to the entry and receives cover for missing slots during the interruption. Messages missed during a worker outage are lost.
@@ -183,6 +186,46 @@ python3 examples/chat/run_anonymous_demo.py --bin build/chat \
   --openssl "$VCPKG_ROOT/installed/x64-linux/tools/openssl/openssl" \
   --ip-family ipv4 --ip-family ipv6 --ip-family dual
 ```
+
+## Randomized Peer Hopping
+
+In peer-hopping mode, each peer has a public entry service, a private publisher origin, and a private attachment listener alongside its Patchbay worker. The terminal uses two encrypted attachments, one for publishing and one for viewing. The first hop sees the terminal's IP address and the chosen forwarding route. The terminal verifies the selected serving peer's certificate pin before it sends a grant. The serving peer sees the entry's address, the short-lived grant, and the temporary feed names. The terminal keeps the room and direct-message keys and the association between chat senders and the temporary feed names. Give the two roles distinct operators for each attachment. A four-container Compose topology demonstrates the network boundaries on one host. [Peer Topology](compose.peer-hopping.yaml) · [Private Attachments](chat_peer_terminal.hpp)
+
+Suppose Alice enters through A and D owns her publisher. Alice's terminal can move the publisher from D to B while Bob keeps receiving through C. D retires its old upstream attempt. Patchbay waits for that attempt to be confirmed inactive before it assigns the same feed to B. Bob can also move his viewer without moving Alice's publisher. Both terminals keep their chat keys and use the same cover schedule. Messages can be lost while a source or viewer moves. If a publisher's old origin is unreachable, same-epoch takeover waits for evidence that the old source attempt is inactive. The next routing epoch provides a fresh feed name. [Source Handoff](../../GUIDE.md#source-ownership)
+
+Each attachment chooses its next serving peer at random from the available route list, excluding the previous serving peer. `CHAT_HOP_SECONDS` sets the lower bound of a randomized wait. The terminal samples a delay from that value through one second below twice that value. The default is 60 seconds. `CHAT_ENTRY_HOP_SECONDS` applies the same rule to first-hop changes and defaults to `0`, which disables scheduled entry changes. Failed attachments can still try another first hop. Set `CHAT_HOP_SECONDS=0` for manual serving hops. Use `/hop publisher`, `/hop viewer`, or `/hop entry` to request a randomized move. Both roles send and receive the same size records for their delivery group, with cover in the idle direction. Operators who collude or observers who watch both ends can still correlate timing.
+
+The offline provisioner issues one-use attachment grants and a fresh random set of feed names in each time window. The peer makes a cluster-authority request to spend a grant once. The shared grant book contains hashes, temporary feed names, and expiry windows. Each terminal's wallet contains its own grants and the order in which to interpret the received feeds. A terminal restarts with a fresh invitation. Grants and their windows are finite in this demo, so provision a new deployment when they run out. Keep the signer and all terminal wallets off the peer hosts.
+
+### Peer-Hopping Setup
+
+Build with `-DPATCHBAY_CHAT_PRIVATE=ON`. Set `CHAT_PRIVACY_IPV4=false` and `CHAT_PRIVACY_IPV6=true` for IPv6-only deployment, or set both to `true` for dual-stack. Use the central vcpkg `openssl` executable when preparing certificates.
+
+```sh
+export CHAT_PRIVACY_MODE=peer-hopping
+export CHAT_BIN="$PWD/build/chat"
+export CHAT_UID="$(id -u):$(id -g)"
+export CHAT_PEER_CONFIG="$PWD/build/peer-deployment"
+python3 examples/chat/run_peer_hopping_demo.py --bin "$CHAT_BIN" \
+  --openssl "$VCPKG_ROOT/installed/x64-linux/tools/openssl/openssl" \
+  --prepare "$CHAT_PEER_CONFIG"
+bash examples/chat/deploy_private_chat.sh up -d
+
+while read -r entry pins; do
+  address=$(bash examples/chat/deploy_private_chat.sh port "${entry%:*}" 9443)
+  printf '%s %s\n' "$address" "$pins"
+done < "$CHAT_PEER_CONFIG/entries.container" > "$CHAT_PEER_CONFIG/entries.host"
+```
+
+Give terminal 1 its own invitation and grant wallet, along with the public entry list and CA certificate. Use the matching `deviceN` directory in each other terminal. For deployments on separate hosts, provision an entry list containing the public entry addresses in place of the local port assignments.
+
+```sh
+device="$CHAT_PEER_CONFIG/device1"
+build/chat/chat --anonymous "$CHAT_PEER_CONFIG/entries.host" peer.chat.test \
+  "$device/peer-ca.crt" "$device/grants" "$device/chat.invite"
+```
+
+Use the same mode when running `bash examples/chat/deploy_private_chat.sh down`. The test runner provisions disposable credentials and checks publisher and viewer movement in the selected address families. [Peer-Hopping Tests](run_peer_hopping_demo.py)
 
 ## Chat Roadmap
 

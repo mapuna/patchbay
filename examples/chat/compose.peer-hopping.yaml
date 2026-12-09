@@ -1,0 +1,91 @@
+# each private worker has its own origin, attachment listener, and entry.
+# expose entry sockets on the client network and keep worker ports private.
+#
+# Author: Anupam Gupta <mapuna@gmail.com>
+# Copyright: Anupam Gupta <mapuna@gmail.com>
+
+x-common: &common
+  image: "${CHAT_IMAGE:-ubuntu:24.04}"
+  user: "${CHAT_UID:?set the test user}"
+  init: true
+  read_only: true
+
+x-peer: &peer
+  <<: *common
+  environment:
+    CHAT_PRIVACY_MODE: peer-hopping
+    CHAT_MODE: "${CHAT_MODE:-peer}"
+  tmpfs: ["/state:mode=1777"]
+
+x-binaries: &binaries "${CHAT_BIN:?set the built binary directory}:/demo:ro"
+x-launch: &launch "./chat_peer.sh:/chat_peer.sh:ro"
+x-grants: &grants "${CHAT_PEER_CONFIG:?set the peer credential directory}/grants.book:/grants.book:ro"
+
+x-entry: &entry
+  <<: *common
+  ports: ["${CHAT_ENTRY_PUBLISH_ADDRESS:-127.0.0.1}::9443"]
+  volumes: [*binaries]
+  networks: [client, transit]
+
+services:
+  alpha:
+    <<: *peer
+    command: [bash, /chat_peer.sh, alpha]
+    volumes: [*binaries, *launch, *grants,
+      "${CHAT_PEER_CONFIG}/alpha:/peer:ro", "${CHAT_PEER_CONFIG}/alpha/worker:/worker:ro"]
+    networks:
+      application: {aliases: [alpha-app]}
+      authority: {aliases: [alpha-raft]}
+      transit: {aliases: [alpha-attach]}
+  beta:
+    <<: *peer
+    command: [bash, /chat_peer.sh, beta]
+    volumes: [*binaries, *launch, *grants,
+      "${CHAT_PEER_CONFIG}/beta:/peer:ro", "${CHAT_PEER_CONFIG}/beta/worker:/worker:ro"]
+    networks:
+      application: {aliases: [beta-app]}
+      authority: {aliases: [beta-raft]}
+      transit: {aliases: [beta-attach]}
+  gamma:
+    <<: *peer
+    command: [bash, /chat_peer.sh, gamma]
+    volumes: [*binaries, *launch, *grants,
+      "${CHAT_PEER_CONFIG}/gamma:/peer:ro", "${CHAT_PEER_CONFIG}/gamma/worker:/worker:ro"]
+    networks:
+      application: {aliases: [gamma-app]}
+      authority: {aliases: [gamma-raft]}
+      transit: {aliases: [gamma-attach]}
+  delta:
+    <<: *peer
+    command: [bash, /chat_peer.sh, delta]
+    volumes: [*binaries, *launch, *grants,
+      "${CHAT_PEER_CONFIG}/delta:/peer:ro", "${CHAT_PEER_CONFIG}/delta/worker:/worker:ro"]
+    networks:
+      application: {aliases: [delta-app]}
+      authority: {aliases: [delta-raft]}
+      transit: {aliases: [delta-attach]}
+  alpha-entry:
+    <<: *entry
+    command: [/demo/chat-entry, --peers, "*:9443", alpha, "beta,beta-attach:9444", "gamma,gamma-attach:9444", "delta,delta-attach:9444"]
+  beta-entry:
+    <<: *entry
+    command: [/demo/chat-entry, --peers, "*:9443", beta, "alpha,alpha-attach:9444", "gamma,gamma-attach:9444", "delta,delta-attach:9444"]
+  gamma-entry:
+    <<: *entry
+    command: [/demo/chat-entry, --peers, "*:9443", gamma, "alpha,alpha-attach:9444", "beta,beta-attach:9444", "delta,delta-attach:9444"]
+  delta-entry:
+    <<: *entry
+    command: [/demo/chat-entry, --peers, "*:9443", delta, "alpha,alpha-attach:9444", "beta,beta-attach:9444", "gamma,gamma-attach:9444"]
+
+x-private: &private
+  internal: true
+  enable_ipv4: ${CHAT_PRIVACY_IPV4:-true}
+  enable_ipv6: ${CHAT_PRIVACY_IPV6:-false}
+
+networks:
+  client:
+    enable_ipv4: ${CHAT_PRIVACY_IPV4:-true}
+    enable_ipv6: ${CHAT_PRIVACY_IPV6:-false}
+  transit: *private
+  application: *private
+  authority: *private

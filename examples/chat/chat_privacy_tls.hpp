@@ -28,6 +28,17 @@ inline constexpr std::array<unsigned char, 17> ALPN{
     16,  'p', 'b', 'c', 'h', 'a', 't', '-', 'g',
     'a', 't', 'e', 'w', 'a', 'y', '/', '1'};
 
+inline constexpr std::array<unsigned char, 14> PEER_ALPN{
+    13, 'p', 'b', 'c', 'h', 'a', 't', '-', 'p', 'e', 'e', 'r', '/', '1'};
+enum class PrivacyTransport : std::uint8_t { SPLIT_PROXY, PEER_HOPPING };
+
+[[nodiscard]] inline std::span<const unsigned char> alpn(
+    PrivacyTransport mode) {
+    return mode == PrivacyTransport::PEER_HOPPING
+               ? std::span<const unsigned char>(PEER_ALPN)
+               : std::span<const unsigned char>(ALPN);
+}
+
 struct TlsFiles {
     const char* ca;
     const char* certificate;
@@ -43,11 +54,14 @@ inline void ignore_sigpipe( ) {
     }
 }
 
+template <PrivacyTransport Mode>
 inline int select_alpn(SSL*, const unsigned char** protocol,
                        unsigned char* size, const unsigned char* offered,
                        unsigned int count, void*) {
     unsigned char* selected = nullptr;
-    if (SSL_select_next_proto(&selected, size, ALPN.data( ), ALPN.size( ),
+    const auto     PROTOCOL = alpn(Mode);
+    if (SSL_select_next_proto(&selected, size, PROTOCOL.data( ),
+                              static_cast<unsigned int>(PROTOCOL.size( )),
                               offered, count) != OPENSSL_NPN_NEGOTIATED) {
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
@@ -55,8 +69,9 @@ inline int select_alpn(SSL*, const unsigned char** protocol,
     return SSL_TLSEXT_ERR_OK;
 }
 
-[[nodiscard]] inline TlsContext tls_context(const TlsFiles& files,
-                                            bool            server) {
+[[nodiscard]] inline TlsContext tls_context(
+    const TlsFiles& files, bool server,
+    PrivacyTransport mode = PrivacyTransport::SPLIT_PROXY) {
     TlsContext context(
         SSL_CTX_new(server ? TLS_server_method( ) : TLS_client_method( )),
         SSL_CTX_free);
@@ -68,11 +83,16 @@ inline int select_alpn(SSL*, const unsigned char** protocol,
         SSL_CTX_set_max_proto_version(CTX, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set1_groups_list(CTX, "MLKEM768") != 1 ||
         SSL_CTX_set1_sigalgs_list(CTX, "mldsa65") != 1 ||
-        SSL_CTX_set_max_early_data(CTX, 0) != 1 ||
-        SSL_CTX_load_verify_locations(CTX, files.ca, nullptr) != 1 ||
-        SSL_CTX_use_certificate_chain_file(CTX, files.certificate) != 1 ||
-        SSL_CTX_use_PrivateKey_file(CTX, files.key, SSL_FILETYPE_PEM) != 1 ||
-        SSL_CTX_check_private_key(CTX) != 1) {
+        SSL_CTX_set_max_early_data(CTX, 0) != 1) {
+        throw std::runtime_error("could not configure private tls policy");
+    }
+    const bool SPLIT = mode == PrivacyTransport::SPLIT_PROXY;
+    if (((!server || SPLIT) &&
+         SSL_CTX_load_verify_locations(CTX, files.ca, nullptr) != 1) ||
+        ((server || SPLIT) &&
+         (SSL_CTX_use_certificate_chain_file(CTX, files.certificate) != 1 ||
+          SSL_CTX_use_PrivateKey_file(CTX, files.key, SSL_FILETYPE_PEM) != 1 ||
+          SSL_CTX_check_private_key(CTX) != 1))) {
         throw std::runtime_error(
             "could not load private tls credentials or policy");
     }
@@ -84,11 +104,18 @@ inline int select_alpn(SSL*, const unsigned char** protocol,
             throw std::runtime_error(
                 "could not disable private tls resumption");
         }
-        SSL_CTX_set_verify(CTX, REQUIRED, nullptr);
-        SSL_CTX_set_alpn_select_cb(CTX, select_alpn, nullptr);
+        SSL_CTX_set_verify(CTX, SPLIT ? REQUIRED : SSL_VERIFY_NONE, nullptr);
+        SSL_CTX_set_alpn_select_cb(
+            CTX,
+            SPLIT ? select_alpn<PrivacyTransport::SPLIT_PROXY>
+                  : select_alpn<PrivacyTransport::PEER_HOPPING>,
+            nullptr);
     } else {
         SSL_CTX_set_verify(CTX, SSL_VERIFY_PEER, nullptr);
-        if (SSL_CTX_set_alpn_protos(CTX, ALPN.data( ), ALPN.size( )) != 0) {
+        const auto PROTOCOL = alpn(mode);
+        if (SSL_CTX_set_alpn_protos(
+                CTX, PROTOCOL.data( ),
+                static_cast<unsigned int>(PROTOCOL.size( ))) != 0) {
             throw std::runtime_error(
                 "could not configure private tls protocol");
         }
@@ -122,8 +149,11 @@ inline int select_alpn(SSL*, const unsigned char** protocol,
 /* the caller owns the socket and uses this tls stream on one thread. */
 class TlsStream {
 public:
-    TlsStream(const TlsContext& context, int fd)
-        : connection(SSL_new(context.get( )), SSL_free), descriptor(fd) {
+    TlsStream(const TlsContext& context, int fd,
+              PrivacyTransport mode = PrivacyTransport::SPLIT_PROXY)
+        : connection(SSL_new(context.get( )), SSL_free),
+          descriptor(fd),
+          mode(mode) {
         if (!connection || SSL_set_fd(connection.get( ), descriptor) != 1) {
             throw std::runtime_error("could not open private tls stream");
         }
@@ -197,7 +227,7 @@ private:
         return SSL_get_verify_result(connection.get( )) == X509_V_OK &&
                protocol != nullptr &&
                std::ranges::equal(std::span(protocol, size),
-                                  std::span(ALPN).subspan<1>( ));
+                                  alpn(mode).subspan<1>( ));
     }
 
     template <typename Operation>
@@ -224,6 +254,7 @@ private:
 
     std::unique_ptr<SSL, decltype(&SSL_free)> connection;
     int                                       descriptor;
+    PrivacyTransport                          mode;
 };
 
 }  // namespace patchbay::chat::privacy

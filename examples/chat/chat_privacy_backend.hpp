@@ -33,8 +33,9 @@ inline constexpr auto VIEW_TIMEOUT  = std::chrono::seconds(5);
 
 class Backend {
 public:
-    Backend(std::string origin, std::string_view workers)
-        : origin(std::move(origin)) {
+    Backend(std::string origin, std::string_view workers,
+            std::string preferred = { })
+        : origin(std::move(origin)), preferred(std::move(preferred)) {
         static_cast<void>(parse_tcp_endpoint(this->origin));
         for (;;) {
             const auto NEXT    = workers.find(',');
@@ -63,19 +64,42 @@ public:
         while (Clock::now( ) < UNTIL) {
             for (const auto& address : entrances) {
                 auto worker = dial(address);
-                if (!worker || !worker->write({"REGISTER", alias})) {
+                if (!worker) {
                     continue;
                 }
-                const auto            OWNER        = worker->read( );
-                constexpr std::size_t OWNER_FIELDS = 3;
-                if (OWNER && OWNER->size( ) == OWNER_FIELDS &&
-                    OWNER->front( ) == "OWNER" && OWNER->at(1) == alias) {
+                const bool REGISTERED =
+                    preferred.empty( )
+                        ? worker->write({"REGISTER", alias})
+                        : worker->write({"REGISTER", alias, preferred});
+                const auto OWNER = REGISTERED ? worker->read( ) : std::nullopt;
+                if (owns(OWNER, alias)) {
                     return source;
+                }
+                if (OWNER && OWNER->front( ) == "OWNER" &&
+                    !preferred.empty( )) {
+                    auto mover = dial(address);
+                    if (mover && mover->write({"MOVE", alias, preferred}) &&
+                        owns(mover->read( ), alias)) {
+                        return source;
+                    }
                 }
             }
             std::this_thread::sleep_for(RETRY_DELAY);
         }
         return nullptr;
+    }
+
+    [[nodiscard]] bool spend(std::string_view digest) const {
+        for (const auto& address : entrances) {
+            auto worker = dial(address);
+            if (worker && worker->write({"SPEND", digest})) {
+                const auto REPLY = worker->read( );
+                if (REPLY && REPLY->size( ) == 1) {
+                    return REPLY->front( ) == "SPENT";
+                }
+            }
+        }
+        return false;
     }
 
     template <typename Delivery>
@@ -104,6 +128,14 @@ public:
     }
 
 private:
+    [[nodiscard]] bool owns(const std::optional<Frame>& owner,
+                            std::string_view            alias) const {
+        constexpr std::size_t OWNER_FIELDS = 3;
+        return owner && owner->size( ) == OWNER_FIELDS &&
+               owner->front( ) == "OWNER" && owner->at(1) == alias &&
+               (preferred.empty( ) || owner->back( ) == preferred);
+    }
+
     [[nodiscard]] std::unique_ptr<Channel> admit(std::string_view session,
                                                  std::uint64_t&   generation,
                                                  std::string& previous) const {
@@ -114,7 +146,9 @@ private:
                 continue;
             }
             const bool SENT =
-                previous.empty( )
+                !preferred.empty( )
+                    ? worker->write({"ADMIT", session, GENERATION, preferred})
+                : previous.empty( )
                     ? worker->write({"ADMIT", session, GENERATION})
                     : worker->write(
                           {"ADMIT_OTHER", session, GENERATION, previous});
@@ -195,6 +229,7 @@ private:
     }
 
     std::string              origin;
+    std::string              preferred;
     std::vector<std::string> entrances;
 };
 

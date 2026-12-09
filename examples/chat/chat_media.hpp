@@ -50,7 +50,10 @@ private:
 
 class Media final : public SourceAcquisitionAdapter {
 public:
-    explicit Media(std::string origin) : origin_address(std::move(origin)) {}
+    explicit Media(std::string                        origin,
+                   std::map<std::string, std::string> peer_origins = { })
+        : origin_address(std::move(origin)),
+          peer_origins(std::move(peer_origins)) {}
 
     [[nodiscard]] bool publisher_present(const SourceId& source) {
         auto origin = dial(origin_address);
@@ -178,7 +181,12 @@ private:
 
     [[nodiscard]] UpstreamObservation query(const UpstreamAttempt& attempt,
                                             std::string_view       action) {
-        auto origin = dial(origin_address);
+        const auto OWNER = peer_origins.find(attempt.assignment.owner_id.value);
+        if (!peer_origins.empty( ) && OWNER == peer_origins.end( )) {
+            return unknown(attempt);
+        }
+        auto origin =
+            dial(OWNER == peer_origins.end( ) ? origin_address : OWNER->second);
         if (!origin ||
             !origin->write({action, attempt.assignment.source_id.value,
                             attempt.attempt_id.value})) {
@@ -203,6 +211,7 @@ private:
     }
 
     std::string                                 origin_address;
+    std::map<std::string, std::string>          peer_origins;
     mutable std::mutex                          mutex;
     std::map<SourceId, std::shared_ptr<Stream>> streams;
 };
