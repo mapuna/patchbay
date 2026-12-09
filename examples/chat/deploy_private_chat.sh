@@ -19,8 +19,16 @@ case "${CHAT_PRIVACY_MODE:-split-proxy}" in
   peer-hopping)
     files=(-f "$chat_directory/compose.peer-hopping.yaml")
     ;;
+  mixnet)
+    files=(-f "$chat_directory/compose.yaml")
+    if [[ "${CHAT_PRIVACY_IPV4:-true}" == false ]]; then
+      files+=(-f "$chat_directory/compose.ipv6.yaml")
+    fi
+    export CHAT_IPV6="${CHAT_PRIVACY_IPV6:-${CHAT_IPV6:-false}}"
+    files+=(-f "$chat_directory/compose.mixnet.yaml")
+    ;;
   *)
-    printf '%s\n' 'CHAT_PRIVACY_MODE must be split-proxy or peer-hopping' >&2
+    printf '%s\n' 'CHAT_PRIVACY_MODE must be split-proxy, peer-hopping, or mixnet' >&2
     exit 2
     ;;
 esac

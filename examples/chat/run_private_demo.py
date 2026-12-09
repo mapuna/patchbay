@@ -62,11 +62,11 @@ def client(demo, device, arguments):
 
                 wait_for(received, f"device {device} did not display {text}")
 
-            def expect_disconnect(self):
+            def expect_disconnect(self, message="private gateway disconnected"):
                 self.exit_code = 1
                 assert child.wait(timeout=15) == self.exit_code
                 self.output.extend(child.stdout.read())
-                assert b"private gateway disconnected" in self.output
+                assert message.encode() in self.output
 
         terminal = Client()
         try:

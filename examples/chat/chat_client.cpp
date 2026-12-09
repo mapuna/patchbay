@@ -26,6 +26,9 @@
 #include "chat_privacy_tls.hpp"
 #include "chat_private.hpp"
 #endif
+#ifdef PATCHBAY_CHAT_MIX
+#include "chat_mix_terminal.hpp"
+#endif
 
 namespace patchbay::chat {
 namespace {
@@ -627,9 +630,17 @@ void run(std::span<char*> args) {
                 run_peer_hopping(args);
                 return;
             }
+#ifdef PATCHBAY_CHAT_MIX
+            if (std::string_view(MODE) == "mixnet") {
+                mix::run_terminal(args, [](auto& chat, const auto& failed) {
+                    anonymous_input(chat, failed);
+                });
+                return;
+            }
+#endif
             if (std::string_view(MODE) != "split-proxy") {
                 throw std::invalid_argument(
-                    "CHAT_PRIVACY_MODE must be split-proxy or peer-hopping");
+                    "unsupported CHAT_PRIVACY_MODE in this build");
             }
         }
         run_anonymous(args);

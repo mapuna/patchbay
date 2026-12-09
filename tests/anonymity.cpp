@@ -1,15 +1,18 @@
 /*
- * verify bounded cell mixing, the delay distribution, and timer behavior.
- * advance a test clock so the checks need no sleeps or network sockets.
+ * verify mix timing and the complete encrypted route, including replay,
+ * tamper and expiry checks. run the forwarding peers on a test clock.
  *
  * Author: Anupam Gupta <mapuna@gmail.com>
  * Copyright: Anupam Gupta <mapuna@gmail.com>
  */
 
+#include <openssl/evp.h>
+
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <patchbay/anonymity/peer.hpp>
 #include <source_location>
 #include <stdexcept>
 
@@ -126,6 +129,89 @@ void check_pacer( ) {
     check(!pacer.take(Clock::time_point::max( )));
 }
 
+[[nodiscard]] KemKey generate_kem_key( ) {
+    const std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> CTX(
+        EVP_PKEY_CTX_new_from_name(nullptr, "ML-KEM-768", nullptr),
+        EVP_PKEY_CTX_free);
+    EVP_PKEY* raw = nullptr;
+    if (!CTX || EVP_PKEY_keygen_init(CTX.get( )) != 1 ||
+        EVP_PKEY_generate(CTX.get( ), &raw) != 1) {
+        throw std::runtime_error("could not generate route fixture key");
+    }
+    return KemKey(raw, EVP_PKEY_free);
+}
+
+void check_packets( ) {
+    constexpr std::uint64_t NOW = 1'000;
+    const std::array        ROUTE{Hop{.id = 2, .key = generate_kem_key( )},
+                           Hop{.id = 3, .key = generate_kem_key( )},
+                           Hop{.id = 1, .key = generate_kem_key( )}};
+    PacketReceiver          first(ROUTE.front( ).key, 1);
+    PacketReceiver          middle(ROUTE.at(1).key);
+    PacketReceiver          gateway(ROUTE.back( ).key);
+    Payload                 payload{ };
+    payload.front( )    = std::byte{0x42};
+    payload.back( )     = std::byte{0xff};
+    const auto ORIGINAL = seal(ROUTE, payload, false, NOW);
+    check(!gateway.open(ORIGINAL, NOW));
+    auto torn = ORIGINAL;
+    torn.at(1200) ^= std::byte{1};
+    check(!first.open(torn, NOW));
+    const auto IN_MIDDLE = first.open(ORIGINAL, NOW);
+    if (!IN_MIDDLE) {
+        throw std::runtime_error("entry packet did not authenticate");
+    }
+    check(IN_MIDDLE->next == ROUTE.at(1).id && IN_MIDDLE->packet != ORIGINAL);
+    torn = ORIGINAL;
+    torn.back( ) ^= std::byte{1};
+    check(!first.open(torn, NOW));
+    const auto IN_GATEWAY = middle.open(IN_MIDDLE->packet, NOW);
+    if (!IN_GATEWAY) {
+        throw std::runtime_error("middle packet did not authenticate");
+    }
+    check(IN_GATEWAY->next == ROUTE.back( ).id &&
+          IN_GATEWAY->packet != IN_MIDDLE->packet);
+    const auto DELIVERED = gateway.open(IN_GATEWAY->packet, NOW);
+    check(DELIVERED && DELIVERED->next == DELIVER &&
+          delivery_payload(*DELIVERED) == payload);
+    check(!gateway.open(IN_GATEWAY->packet, NOW));
+    check(!first.open(seal(ROUTE, payload, false, NOW), NOW));
+    check(!first.open(ORIGINAL, NOW + 61));
+    check(!first.open(ORIGINAL, NOW));
+    const auto COVER = seal(std::span(&ROUTE.back( ), 1), payload, true, NOW);
+    const auto OPEN  = gateway.open(COVER, NOW);
+    check(OPEN && OPEN->next == DROP);
+}
+
+void check_forwarding( ) {
+    const std::array        ROUTE{Hop{.id = 2, .key = generate_kem_key( )},
+                           Hop{.id = 1, .key = generate_kem_key( )}};
+    constexpr auto          NOW  = Clock::time_point{ };
+    constexpr auto          LATE = NOW + 1h;
+    constexpr std::uint64_t WALL = 1'000;
+    constexpr MixOptions    QUEUE{.capacity = 2, .mean_delay = 1ms};
+    Peer    sender(ROUTE.front( ).key, std::span(&ROUTE.back( ), 1),
+                   {.queue = QUEUE, .send_interval = 1ms, .delivery = false}, NOW);
+    Peer    receiver(ROUTE.back( ).key, { },
+                     {.queue = QUEUE, .send_interval = 1ms, .delivery = true},
+                     NOW);
+    Payload payload{ };
+    payload.front( ) = std::byte{42};
+    check(!sender.receive(seal(ROUTE, payload, false, WALL), NOW, WALL));
+    unsigned int count = 0;
+    sender.poll(LATE, WALL, [&](auto hop, const auto& packet) {
+        ++count;
+        check(hop == ROUTE.back( ).id);
+        check(receiver.receive(packet, LATE, WALL) == payload);
+    });
+    check(count == 1);
+    sender.poll(LATE + 1h, WALL, [&](auto, const auto& packet) {
+        ++count;
+        check(!receiver.receive(packet, LATE + 1h, WALL));
+    });
+    check(count == 2);
+}
+
 }  // namespace
 
 int main( ) {
@@ -136,4 +222,6 @@ int main( ) {
     check_sampling( );
     check_queue( );
     check_pacer( );
+    check_packets( );
+    check_forwarding( );
 }

@@ -18,6 +18,7 @@ A private delivery group is the set of devices that all follow the same publishe
 | Overlapping Private Rooms | A delivery group can include 2 to 16 devices and up to 16 rooms. A terminal can switch between its rooms and direct conversations without changing its subscriptions. |
 | Private Chat Through an Entry Relay | `--anonymous` takes the entry address and gateway credentials. The origin and workers see the gateway's network address, and the gateway keeps worker names and addresses out of terminal replies. |
 | Randomized Peer Hopping | With `CHAT_PRIVACY_MODE=peer-hopping`, the same private terminal moves its publisher and viewer independently among four eligible peers. Each peer can accept entries and serve attachments. |
+| Mixed Private Chat | With `CHAT_PRIVACY_MODE=mixnet`, each upload goes through two randomly chosen mix peers. Every terminal receives the same signed feed. The delivery service keeps the workers' endpoints private. |
 | Viewer Recovery | A terminal can reconnect its viewer to another worker and restore its subscriptions while the process and its publisher remain running. |
 | Private Message Validation | The ratchets accept bounded reordering and reject replays, tampering, and forged room senders. Fresh invitations can exclude a removed member from future room messages. |
 
@@ -227,6 +228,57 @@ build/chat/chat --anonymous "$CHAT_PEER_CONFIG/entries.host" peer.chat.test \
 
 Use the same mode when running `bash examples/chat/deploy_private_chat.sh down`. The test runner provisions disposable credentials and checks publisher and viewer movement in the selected address families. [Peer-Hopping Tests](run_peer_hopping_demo.py)
 
+## Mixed Private Chat
+
+Alice's terminal wraps each upload for two randomly chosen forwarding peers and the delivery service. Each forwarding peer opens one layer and adds a random wait. The first peer can see Alice's IP address. It gets the next peer's address from its own layer. The delivery service authenticates an upload token behind both forwarding hops and handles the Patchbay publisher and viewer connections. It broadcasts a single signed feed to every terminal, including terminals outside Alice's room. They all receive the same opaque slots. Alice and the people in her room hold the keys to read them. [Anonymity Extension](../../ANONYMITY.md)
+
+### Mixnet Setup
+
+Add `-DPATCHBAY_BUILD_ANONYMITY=ON` to the library build above and reinstall it. Add `-DPATCHBAY_CHAT_PRIVATE=ON -DPATCHBAY_CHAT_MIX=ON` to the example build. Use the central vcpkg `openssl` executable to create the mix keys. The test provisioner creates four device invitations and three relay keys. Give each participant only their own invitation and token alongside the public route and verification files.
+
+```sh
+export CHAT_PRIVACY_MODE=mixnet
+export CHAT_BIN="$PWD/build/chat"
+export CHAT_UID="$(id -u):$(id -g)"
+export CHAT_MIX_KEYS="$PWD/build/mix-deployment"
+export CHAT_CERTS="$PWD/build/mix-workers"
+openssl="$VCPKG_ROOT/installed/x64-linux/tools/openssl/openssl"
+python3 -B examples/chat/run_demo.py --certs "$CHAT_CERTS"
+python3 -B examples/chat/run_mix_demo.py --binary "$CHAT_BIN" \
+  --openssl "$openssl" --prepare "$CHAT_MIX_KEYS"
+bash examples/chat/deploy_private_chat.sh up -d
+
+{
+  printf '1 gateway - public/gateway.pem\n'
+  id=2
+  for relay in a b c; do
+    address=$(bash examples/chat/deploy_private_chat.sh port --protocol udp "mix-$relay" 9443)
+    printf '%s relay-%s %s public/%s.pem\n' "$id" "$relay" "$address" "$relay"
+    id=$((id + 1))
+  done
+} > "$CHAT_MIX_KEYS/terminal.routes"
+```
+
+Open one terminal per device. Change `device1` to `device2`, `device3`, or `device4` in the other terminals. Pass the public TCP feed endpoints as one comma-separated argument. The terminal independently rotates its download peer and can switch if an entry stops sending fresh records.
+
+```sh
+device="$CHAT_MIX_KEYS/device1"
+feeds=$(for relay in a b c; do
+  bash examples/chat/deploy_private_chat.sh port "mix-$relay" 9443
+done | paste -sd,)
+"$CHAT_BIN/chat" --anonymous "$CHAT_MIX_KEYS/terminal.routes" "$feeds" \
+  "$CHAT_MIX_KEYS/public/feed.pem" "$device/token" "$device/chat.invite"
+```
+
+For an IPv6-only host run, set `CHAT_PRIVACY_IPV4=false`, `CHAT_PRIVACY_IPV6=true`, and `CHAT_ENTRY_PUBLISH_ADDRESS='[::1]'` before starting Compose. Each 8 KiB upload cell travels in eight 1,041-byte UDP datagrams. The TCP bulletin serves live traffic and repeats signed snapshots. Keep the devices' and peers' clocks synchronized. Stopping the delivery service eventually closes the terminal when it can no longer obtain fresh signed records. Restarting a terminal requires a fresh invitation.
+
+Use the same deployment variables with `bash examples/chat/deploy_private_chat.sh down -v`. The disposable runner below checks direct and room delivery in coordinator and peer modes, verifies shared bulletins and network isolation, and stops the delivery service to check how terminals disconnect.
+
+```sh
+python3 -B examples/chat/run_mix_demo.py --binary "$CHAT_BIN" \
+  --openssl "$openssl" --mode both --family all
+```
+
 ## Chat Roadmap
 
 | Scenario | Work Remaining |
@@ -375,6 +427,8 @@ Verify the TLS and chat steps from each participating DMZ before testing an outa
 | [chat_ratchet_test.cpp](chat_ratchet_test.cpp), [run_private_demo.py](run_private_demo.py) | Exercise the private ratchets, room and direct delivery, and viewer recovery. |
 | [chat_entry.cpp](chat_entry.cpp), [chat_gateway.cpp](chat_gateway.cpp), [chat_privacy_backend.hpp](chat_privacy_backend.hpp) | Forward authenticated TLS through the entry and keep placement, subscriptions, and worker recovery behind the gateway. |
 | [run_anonymous_demo.py](run_anonymous_demo.py), [compose.privacy.yaml](compose.privacy.yaml) | Provision and test the isolated entry, gateway, and worker networks. |
+| [chat_mix.cpp](chat_mix.cpp), [chat_mix_links.hpp](chat_mix_links.hpp), [chat_mix_feed.hpp](chat_mix_feed.hpp), [chat_mix_terminal.hpp](chat_mix_terminal.hpp) | Run peers, route encrypted uploads, distribute the signed shared feed, and connect the existing private terminal. |
+| [chat_mix_test.cpp](chat_mix_test.cpp), [run_mix_demo.py](run_mix_demo.py), [compose.mixnet.yaml](compose.mixnet.yaml) | Test datagram reassembly and exercise group and direct chat through separate relay and worker services with ephemeral credentials. |
 | [CMakeLists.txt](CMakeLists.txt) | Builds the example and its tests against the installed cluster package. |
 
 ## Versioning

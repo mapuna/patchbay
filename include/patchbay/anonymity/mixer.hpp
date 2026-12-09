@@ -20,7 +20,7 @@
 namespace patchbay::anonymity {
 
 using Clock                             = std::chrono::steady_clock;
-inline constexpr std::size_t CELL_BYTES = 2048;
+inline constexpr std::size_t CELL_BYTES = 8192;
 using Cell                              = std::array<std::byte, CELL_BYTES>;
 
 struct OutboundCell {

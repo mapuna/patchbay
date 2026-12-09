@@ -1,30 +1,45 @@
 # Patchbay Anonymity Extension
 
-Patchbay applications can opt into an anonymity transport built from Patchbay peers. The chat example is the first planned consumer. Deployments that need predictable streaming latency can use the core or cluster library on its own. The extension has its own build target and dependency.
+A Patchbay application can add packet mixing to its transport by linking `patchbay::anonymity`. The chat example uses it for live private rooms and direct messages. Cluster placement, admission and media relay use their existing targets and peer protocol. The optional component uses libsodium and OpenSSL 3.5 or newer.
 
 ## Packet Mixing
 
-Suppose Alice sends Bob a message and Carol sends Dan a message a moment later. If each message creates a distinct burst on its way in and out, an observer can try to match the bursts, even if the messages are encrypted and Alice changes entry peers. In the proposed transport, a peer gives each incoming packet its own random delay. Carol's packet can become ready before Alice's. The peer has a separate send clock and sends cover traffic when there is no ready packet. An idle slot and a real message should look alike on the wire. Independent delays and cover traffic are also central to the published Loopix and Nym designs. [Loopix paper](https://www.usenix.org/conference/usenixsecurity17/technical-sessions/presentation/piotrowska) · [Nym mixnet documentation](https://nym.com/docs/network/mixnet-mode/mixing)
+Suppose Alice sends Bob a message just before Carol sends Dan a message. A relay that forwards on arrival lets someone watching both sides compare the two bursts. A Patchbay mix gives each packet its own random wait. Carol's packet can leave first. Each link also has a separate send clock. At a send opportunity, the peer forwards an eligible packet or creates cover for that link. A quiet link can carry packets even when neither Alice nor Carol is typing. Independent delays and cover traffic are used in Loopix and the Nym mix network. [Loopix paper](https://www.usenix.org/conference/usenixsecurity17/technical-sessions/presentation/piotrowska) · [Nym mixnet documentation](https://nym.com/docs/network/mixnet-mode/mixing)
 
-Any participating Patchbay peer can forward mixed traffic. Clients select a path through peers, using authenticated peer information and avoiding multiple hops operated by the same party where possible. The first peer can see Alice's IP address. Its packet header should reveal only the information that peer needs for forwarding, such as the next hop. Chat credentials, room membership, and delivery information belong inside encryption for the intended audience. The client-facing endpoint list should contain forwarding endpoints only. Patchbay worker endpoints and placement data should stay on the private side.
+Alice's terminal chooses two distinct forwarding peers independently for each upload. It starts with the packet for the delivery service, wraps it for the second peer, then wraps that packet for the first peer. Each peer authenticates and removes one layer. It reads the next configured hop and fills the unused tail with fresh random bytes. The encrypted bytes on each link differ. Cover uses an authenticated drop instruction for the receiving peer. A replay uses the same authenticated encapsulation even if someone edits the unused tail. Peers remember accepted encapsulations until expiry, bounded by the size of the replay table. The replay table is in memory. [Packet Codec](src/anonymity/packet.cpp) · [Peer Scheduling](src/anonymity/peer.cpp)
 
-## Scheduling Library
+The layer uses ML-KEM-768 from OpenSSL and XChaCha20-Poly1305 from libsodium. The sender authenticates the route directory out of band. The directory pins each peer's public key and a unique operator label. Real operator independence depends on deployment. The chat ratchets run inside the innermost layer using the existing chat keys. [OpenSSL ML-KEM](https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-KEM/)
 
-The first implementation provides `MixQueue` and `SendPacer`. `MixQueue` holds a bounded number of fixed-size 2 KiB cells. Each accepted cell gets an independently sampled delay. `SendPacer` provides independently sampled send opportunities whether or not data is queued. At each opportunity, a host can take a ready cell or supply a cover cell. The host supplies monotonic time and serializes access. A missed timer causes one send opportunity and a fresh sample, which prevents bursts of catch-up traffic after a stalled event loop. The 2 KiB size is a scheduler choice. Wire overhead, fragmentation, and the final packet size remain design decisions.
+## Shared Chat Feed
 
-Build and install Patchbay with `PATCHBAY_BUILD_ANONYMITY=ON` and use libsodium from the centralized vcpkg installation. Link the extension explicitly in the host.
+The delivery service opens the innermost layer, checks the upload token and forwards the opaque slot through the Patchbay cluster under its provisioned publisher alias. Each enrolled alias has a fixed publishing interval. The service sends a cover slot when its queue for that alias is empty. Workers and the origin connect only to the internal components of the deployment.
+
+Every terminal gets the same signed bulletin with 16 slot positions, including padding for unused positions. Alice's upload to Bob creates no separate download request for Bob. He reads the same positions as Carol and Dan. His terminal can open the message because it has the right ratchet state. Relays mirror the shared bulletin and send it at a fixed interval to their connected clients. A terminal can rotate its download relay independently of its uploads and reconnect to another relay if its feed stalls. The bulletin's ML-DSA-65 signature and signed timestamp let clients reject forged or stale snapshots. No clients exchange a chat credential on the download connection.
+
+## Operator Boundaries
+
+| Component | Information Available |
+| --- | --- |
+| First forwarding peer | The incoming socket address, its own layer, and the next forwarding peer. |
+| Intermediate forwarding peer | The preceding socket address and the delivery hop. Any public forwarder can serve as the first or the intermediate peer. |
+| Entry serving the shared feed | The IPs of its connected readers and the signed ciphertext bulletin common to all readers. |
+| Delivery service | The forwarding peers' addresses, provisioned upload tokens and publisher aliases, and cluster endpoints. |
+| Patchbay workers and origin | The delivery service and publisher aliases used for the common feed. |
+| Chat terminal | The public relay addresses, the delivery service's public keys and the invitation's keys and aliases. |
+
+The first hop and the download relay can see a terminal's IP and online intervals. A stable delivery group can reveal its roster if the group coincides with a single room. Operators who collude, a global observer watching many sessions, or an active peer that drops or times its traffic can still make inferences. A compromised signing or private hop key changes the threat model. This format needs independent cryptographic review. The demonstrated scope is a small live cohort with pinned operators and bounded queues.
+
+## Build and Qualification
+
+Build and install Patchbay with `PATCHBAY_BUILD_ANONYMITY=ON` using the centralized vcpkg installation. A host can supply its own datagram I/O around `Peer`, `MixQueue` and `SendPacer`. The host serializes calls and supplies monotonic scheduling time and synchronized wall time for expiry.
 
 ```cmake
 find_package(patchbay CONFIG REQUIRED COMPONENTS anonymity)
 target_link_libraries(my_app PRIVATE patchbay::anonymity)
 ```
 
-The public header is `<patchbay/anonymity/mixer.hpp>`. This component schedules opaque bytes. Chat continues using its existing transports. The scheduler alone provides no network anonymity.
+The chat adapter sends each 8 KiB cell as eight 1,041-byte UDP datagrams to fit below the IPv6 minimum MTU after headers. Each send gets a fresh transfer ID for that hop. The receiver accepts out-of-order segments and expires incomplete transfers after two seconds. UDP loss, restarts and a full or expired queue can lose messages. The download side repeats signed bulletins at fixed intervals.
 
-## Peer Transport
+Use the chat Compose runner to verify private room and direct delivery, check that two entry peers publish common signed records, inspect the service network boundaries, and stop the delivery service to test loss of the signed feed. [Chat Mix Setup](examples/chat/README.md#mixnet-setup)
 
-The next transport slice needs authenticated per-hop packet layers so adjacent links carry different ciphertext, authenticated peer selection, replay rejection, and cover cells that share the same wire format as data. A multi-peer experiment should exercise sending and receiving while clients are idle, submitting messages, fetching messages, and reconnecting. Otherwise, a receive burst or fast retry can reveal the relationship that outbound mixing was meant to hide. Queue saturation needs bounded memory and a retry policy that keeps the send clock independent of the application. Capture tests must also cover acknowledgments, connection setup, and recovery behavior.
-
-## Anonymity Evaluation
-
-Start with a passive observer who can see packet sizes, directions, and timestamps on the links near both clients. In a controlled deployment, compare direct chat, randomized peer hopping, and the mix transport under the same offered load. Record how often an observer's first guess matches the real sender and receiver, alongside the chance baseline for the available candidates. Include sparse traffic, long observation windows, repeated conversations, loss, and reconnects. Report median and 95th-percentile delivery time, delivery success, and bytes sent per idle and active client. Repeat the experiment with colluding or actively disruptive relays before making claims about those capabilities. Treat results as specific to the workloads, network size, operator diversity, and adversaries tested. Nym is a reference for the protection to measure. A comparison needs evidence from comparable conditions.
+Comparing the protection with Nym requires traces from both sides under the same workloads and observer model. Use direct chat, randomized hopping and the mix mode with matched candidate counts. Report how often the observer's first guess matches the actual sender and recipient, along with chance accuracy, loss, median and 95th-percentile delivery times, and idle and active bandwidth. Vary the level of cover, cohort size, observation time and operator overlap. The Compose checks establish the traffic format, delivery and topology. A controlled trace comparison is still needed to measure a global observer's success.

@@ -276,11 +276,11 @@ struct TcpEndpoint {
 
 /* each session owns its socket until it completes. finished jobs are joined. */
 template <typename Handler>
-void serve(std::string_view endpoint, const Handler& handle) {
-    const auto          LISTENERS = listen(endpoint);
+void serve(const std::vector<Socket>& listeners, const Handler& handle,
+           const std::stop_token& stop) {
     std::vector<pollfd> poll_items;
-    poll_items.reserve(LISTENERS.size( ));
-    for (const auto& listener : LISTENERS) {
+    poll_items.reserve(listeners.size( ));
+    for (const auto& listener : listeners) {
         poll_items.push_back(
             {.fd = listener.get( ), .events = POLLIN, .revents = 0});
     }
@@ -289,7 +289,7 @@ void serve(std::string_view endpoint, const Handler& handle) {
         handle(peer);
     };
     std::vector<std::future<void>> jobs;
-    for (;;) {
+    while (!stop.stop_requested( )) {
         constexpr auto READY = std::chrono::seconds(0);
         std::erase_if(jobs, [READY](const auto& job) {
             return job.wait_for(READY) == std::future_status::ready;
@@ -310,6 +310,11 @@ void serve(std::string_view endpoint, const Handler& handle) {
             }
         }
     }
+}
+
+template <typename Handler>
+void serve(std::string_view endpoint, const Handler& handle) {
+    serve(listen(endpoint), handle, std::stop_token{ });
 }
 
 }  // namespace patchbay::chat

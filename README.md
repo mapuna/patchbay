@@ -35,6 +35,8 @@ Every connected device sends a fixed-size encrypted or cover slot four times per
 
 In the direct LAN mode, the origin and workers see client network addresses. With the split entry and gateway, the entry sees the client's network address and forwards an encrypted stream to the gateway. The origin and workers see the gateway's network address. The gateway handles worker placement and viewer recovery without sending a worker address or identity to the terminal. The entry and gateway need separate operators for this privacy boundary. An observer who sees both links can still correlate traffic timing. [Network Anonymity and Hidden Workers](examples/chat/README.md#network-anonymity-and-hidden-workers)
 
+In mixnet mode, each upload takes a random route through two Patchbay forwarding peers. The peers delay packets and fill unused send opportunities with cover. All terminals receive the same signed feed, so a one-to-one message has no recipient-specific download. This mode uses a separate optional library. [Anonymity Extension](ANONYMITY.md) · [Chat Mix Setup](examples/chat/README.md#mixnet-setup)
+
 The private client uses versioned invitations and a Patchbay-specific ratchet format. The Linux example includes tests for room delivery, forged and replayed frames, removal after reprovisioning, direct messages, and viewer reconnect. The protocol needs independent cryptographic review before use for sensitive conversations. Android BLE and performance benchmarking remain separate work. [Chat Ratchet Tests](examples/chat/chat_ratchet_test.cpp) · [Private Chat Compose Tests](examples/chat/run_private_demo.py)
 
 ## Independent Source and Session Placement
@@ -256,7 +258,7 @@ target_link_libraries(my_app PRIVATE patchbay::patchbay)
 
 Set `PATCHBAY_BUILD_TESTS=ON` when configuring Patchbay to enable the admission regression suite. Build the project and use `ctest --test-dir build --output-on-failure` to run it from the source directory.
 
-Set `PATCHBAY_BUILD_ANONYMITY=ON` to build the optional packet scheduler for privacy-sensitive applications. The current extension supplies packet mixing and an independent send clock. The design describes how Patchbay peers will use both for anonymous chat. [Anonymity Extension](ANONYMITY.md)
+Set `PATCHBAY_BUILD_ANONYMITY=ON` to build the optional `patchbay::anonymity` target. It supplies encrypted per-hop packets, bounded mixing queues and independent per-link send clocks. [Anonymity Extension](ANONYMITY.md)
 
 ### Networked Runtime
 

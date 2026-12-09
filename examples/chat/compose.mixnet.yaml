@@ -1,0 +1,91 @@
+# run a separate transport mesh in front of the private patchbay workers.
+# publish only relay endpoints. keep gateway, origin and authority sockets
+# on internal networks and give each relay only its own private key.
+#
+# Author: Anupam Gupta <mapuna@gmail.com>
+# Copyright: Anupam Gupta <mapuna@gmail.com>
+
+x-relay: &relay
+  image: "${CHAT_IMAGE:-ubuntu:24.04}"
+  user: "${CHAT_UID:?set the test user}"
+  init: true
+  read_only: true
+  ports:
+    - "${CHAT_ENTRY_PUBLISH_ADDRESS:-127.0.0.1}::9443/udp"
+    - "${CHAT_ENTRY_PUBLISH_ADDRESS:-127.0.0.1}::9443/tcp"
+  networks: [client, transit]
+
+services:
+  origin:
+    ports: !reset []
+  alpha:
+    ports: !reset []
+  beta:
+    ports: !reset []
+  gamma:
+    ports: !reset []
+  solo:
+    ports: !reset []
+  mix-a:
+    <<: *relay
+    command: [/demo/chat-mix, peer, "2", /internal.routes, /private/kem.pem,
+              "*:9443", "*:9443", "mix-dropbox:9444"]
+    volumes:
+      - "${CHAT_BIN:?set the binary directory}:/demo:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/public:/keys:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/internal.routes:/internal.routes:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/a:/private:ro"
+    networks:
+      client: {}
+      transit: {aliases: [mix-link-a]}
+  mix-b:
+    <<: *relay
+    command: [/demo/chat-mix, peer, "3", /internal.routes, /private/kem.pem,
+              "*:9443", "*:9443", "mix-dropbox:9444"]
+    volumes:
+      - "${CHAT_BIN:?set the binary directory}:/demo:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/public:/keys:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/internal.routes:/internal.routes:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/b:/private:ro"
+    networks:
+      client: {}
+      transit: {aliases: [mix-link-b]}
+  mix-c:
+    <<: *relay
+    command: [/demo/chat-mix, peer, "4", /internal.routes, /private/kem.pem,
+              "*:9443", "*:9443", "mix-dropbox:9444"]
+    volumes:
+      - "${CHAT_BIN:?set the binary directory}:/demo:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/public:/keys:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/internal.routes:/internal.routes:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/c:/private:ro"
+    networks:
+      client: {}
+      transit: {aliases: [mix-link-c]}
+  mix-gateway:
+    image: "${CHAT_IMAGE:-ubuntu:24.04}"
+    user: "${CHAT_UID:?set the test user}"
+    init: true
+    read_only: true
+    command: [/demo/chat-mix, gateway, /internal.routes, /private/kem.pem,
+              "mix-dropbox:9444", "mix-dropbox:9444", /private/feed.pem,
+              /private/roster, "origin:9100", "alpha:9110,beta:9110,gamma:9110"]
+    volumes:
+      - "${CHAT_BIN:?set the binary directory}:/demo:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/public:/keys:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/internal.routes:/internal.routes:ro"
+      - "${CHAT_MIX_KEYS:?set the mix credentials directory}/gateway:/private:ro"
+    networks:
+      transit: {aliases: [mix-dropbox]}
+      application: {}
+
+networks:
+  client:
+    enable_ipv4: ${CHAT_PRIVACY_IPV4:-true}
+    enable_ipv6: ${CHAT_PRIVACY_IPV6:-false}
+  transit:
+    internal: true
+    enable_ipv4: ${CHAT_PRIVACY_IPV4:-true}
+    enable_ipv6: ${CHAT_PRIVACY_IPV6:-false}
+  application:
+    internal: true
